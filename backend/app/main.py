@@ -13,7 +13,7 @@ from app.api.v1.routes_events import router as events_router
 
 from app.core.config import settings
 from app.core.security import log_auth_configuration, require_api_key
-from app.db.init_db import init_db
+from app.db.migrate import run_migrations, schema_is_current
 from app.services.email_analyzer.eml_analyzer_service import log_analyzer_configuration
 from app.services.enrichment.core_service.http_client import close_http_client
 
@@ -23,12 +23,26 @@ logging.basicConfig(
 )
 
 
+logger = logging.getLogger(__name__)
+
+
+def _prepare_database() -> None:
+    """
+    Schema changes are applied by `python -m app.db.migrate` (the Docker image
+    runs it before starting the API). DB_AUTO_MIGRATE=true runs them here
+    instead, which is handy when starting uvicorn directly in development.
+    """
+    if settings.DB_AUTO_MIGRATE:
+        run_migrations()
+    elif not schema_is_current():
+        logger.error("Database schema is not up to date. Run: python -m app.db.migrate")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     log_auth_configuration()
     log_analyzer_configuration()
-    # Create DB tables if they don't exist (dev only)
-    init_db()
+    _prepare_database()
     yield
     # Close the shared outbound HTTP client (provider APIs, webhooks).
     await close_http_client()

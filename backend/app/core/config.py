@@ -23,6 +23,9 @@ class Settings(BaseSettings):
     POSTGRES_DB: str = "soc_enrich"
     POSTGRES_USER: str = "soc_user"
     POSTGRES_PASSWORD: str = "soc_password"
+    # Apply migrations at API startup (development convenience). In Docker
+    # the image runs `python -m app.db.migrate` before starting the API.
+    DB_AUTO_MIGRATE: bool = False
 
     # External APIs
     ABUSEIPDB_API_KEY: str | None = None

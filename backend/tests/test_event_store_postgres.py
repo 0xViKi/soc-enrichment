@@ -4,31 +4,25 @@ Integration tests against a real Postgres (JSONB queries, schema updates).
 Skipped unless TEST_DATABASE_URL is set, e.g.
   TEST_DATABASE_URL=postgresql+psycopg2://soc_user:soc_password@localhost:5432/soc_test
 """
-import os
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker
 
-from app.db import init_db as init_db_module
-from app.db.base_class import Base
+from app.db.migrate import run_migrations
 from app.schemas.events import EventIngestRequest
 from app.services.events import event_store_service as store_module
+from tests.pg_utils import DB_URL, fresh_engine
 
-DB_URL = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DB_URL, reason="TEST_DATABASE_URL not set")
 
 
 @pytest.fixture
 def store(monkeypatch):
-    engine = create_engine(DB_URL)
-    Base.metadata.drop_all(engine)
-    monkeypatch.setattr(init_db_module, "engine", engine)
+    engine = fresh_engine()
+    run_migrations(engine)
     monkeypatch.setattr(store_module, "SessionLocal", sessionmaker(bind=engine))
-    init_db_module.init_db()
     yield store_module.EventStoreService()
-    Base.metadata.drop_all(engine)
     engine.dispose()
 
 
@@ -37,18 +31,6 @@ def ingest(store, ips, event_type=None, occurred_at=None):
         source="wazuh", event_type=event_type, occurred_at=occurred_at,
         iocs={"src_ips": ips}, raw_event={"original": True},
     ))
-
-
-def test_init_db_is_idempotent_and_upgrades_old_schema(store):
-    engine = init_db_module.engine
-    with engine.begin() as conn:
-        conn.execute(text("ALTER TABLE events DROP COLUMN enrichment"))
-        conn.execute(text("DROP INDEX ix_events_iocs_gin"))
-    init_db_module.init_db()
-    init_db_module.init_db()
-    insp = inspect(engine)
-    assert "enrichment" in {c["name"] for c in insp.get_columns("events")}
-    assert "ix_events_iocs_gin" in {i["name"] for i in insp.get_indexes("events")}
 
 
 def test_count_events_with_src_ip_uses_window_and_type(store):

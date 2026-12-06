@@ -16,7 +16,8 @@ COPY pyproject.toml /app/
 RUN poetry config virtualenvs.create false \
  && poetry install --no-interaction --no-ansi --no-root --only main
 
-# Copy app code
+# Copy app code (includes Alembic migrations in app/db/migrations)
+COPY alembic.ini /app/
 COPY app /app/app
 
 # Run as an unprivileged user
@@ -25,4 +26,5 @@ USER appuser
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# Apply database migrations, then start the API.
+CMD ["sh", "-c", "python -m app.db.migrate && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]

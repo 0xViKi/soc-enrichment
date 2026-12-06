@@ -89,6 +89,19 @@ Security defaults:
 - `.eml` uploads are limited to `MAX_EML_UPLOAD_MB` (default 10).
 - The backend container runs as a non-root user.
 
+Database migrations (Alembic):
+
+```bash
+cd backend
+python -m app.db.migrate                                    # upgrade to latest (Docker runs this on start)
+python -m app.db.migrate --check                            # exit 1 if the schema is behind
+alembic revision --autogenerate -m "describe the change"    # after changing a model
+```
+
+Databases created before migrations existed are detected and adopted
+automatically. For local development without Docker, `DB_AUTO_MIGRATE=true`
+applies migrations when uvicorn starts.
+
 Running tests:
 
 ```bash
@@ -101,7 +114,7 @@ Postgres integration tests run when `TEST_DATABASE_URL` is set.
 
 ## Tech Stack
 - **FastAPI** (backend API)
-- **SQLAlchemy + Alembic** (persistence)
+- **SQLAlchemy + Alembic** (persistence, migrations)
 - **Pydantic** (validation)
 - **Jinja2** (email report rendering)
 
