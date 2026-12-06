@@ -104,15 +104,18 @@ async def analyze_email_pipeline(file: UploadFile) -> EmailAnalysisData:
     attachments = _parse_attachments(eml)
     verdicts = _parse_verdicts(raw)
 
+    iocs = _build_iocs(header, attachments)
+    enrichment = await enrich_email_iocs(iocs)
+
+    # Enrich first so IOC risk (hash / domain / IP scores) feeds the email
+    # score. Previously enrichment was never passed in and was ignored.
     risk = compute_email_risk(
         header=header,
         bodies=bodies,
         attachments=attachments,
         verdicts=verdicts,
+        enrichment=enrichment,
     )
-
-    iocs = _build_iocs(header, attachments)
-    enrichment = await enrich_email_iocs(iocs)
 
     return EmailAnalysisData(
         raw=raw,

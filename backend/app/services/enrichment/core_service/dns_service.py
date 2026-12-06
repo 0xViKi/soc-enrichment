@@ -1,6 +1,7 @@
 from typing import List, Optional, Tuple
 
 import dns.resolver
+import dns.reversename
 
 
 async def resolve_a_records(ip_or_host: str) -> tuple[list[str], Optional[str]]:
@@ -19,6 +20,23 @@ async def resolve_a_records(ip_or_host: str) -> tuple[list[str], Optional[str]]:
         return a_records, None
     except Exception as e:
         return [], str(e)
+
+
+async def resolve_ptr(ip: str) -> tuple[Optional[str], Optional[str]]:
+    """
+    Reverse (PTR) lookup for an IP address.
+    Returns (hostname or None, error or None). NXDOMAIN (no PTR) is not an error.
+    """
+    resolver = dns.resolver.Resolver()
+    try:
+        answers = resolver.resolve(dns.reversename.from_address(ip), "PTR")
+        for rdata in answers:
+            return str(rdata.target).rstrip("."), None
+        return None, None
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return None, None
+    except Exception as e:
+        return None, str(e)
 
 
 async def resolve_dns_records(domain: str) -> dict:

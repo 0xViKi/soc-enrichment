@@ -13,7 +13,7 @@ from app.schemas.enrich.domain_enrich import (
 from app.services.enrichment.core_service.dns_service import resolve_dns_records
 from app.services.enrichment.core_service.whois_service import normalize_whois
 from app.services.enrichment.core_service.urlscan_service import search_urlscan_domain
-from app.services.enrichment.core_service.vt_service import fetch_vt_domain
+from app.services.enrichment.core_service.vt_service import fetch_vt_domain, vt_categories
 from app.services.risk_scoring.domain_risk import compute_domain_risk
 from app.services.enrichment.core_service.retry import async_retry
 
@@ -57,6 +57,60 @@ async def _safe_vt_domain(domain: str) -> Optional[dict]:
         return None
 
 
+# --------------------------------------------------------
+# Provider response parsing (pure functions, unit-tested)
+# --------------------------------------------------------
+
+def parse_urlscan(raw: Optional[dict]) -> URLScanData:
+    """
+    Normalize a urlscan.io search response. A result only counts as malicious
+    when urlscan's overall verdict says so (a non-zero `score` alone is not a
+    malicious verdict).
+    """
+    if not raw:
+        return URLScanData(enabled=False)
+
+    findings: List[URLScanFinding] = []
+    malicious_count = 0
+    for item in raw.get("results") or []:
+        task = item.get("task", {}) or {}
+        page = item.get("page", {}) or {}
+        overall = (item.get("verdicts", {}) or {}).get("overall", {}) or {}
+        malicious = bool(overall.get("malicious"))
+        if malicious:
+            malicious_count += 1
+        findings.append(
+            URLScanFinding(
+                task_url=task.get("url"),
+                page_url=page.get("url"),
+                status=str(page.get("status")) if page.get("status") is not None else None,
+                tags=item.get("tags", []) or [],
+                malicious=malicious,
+                raw=item,
+            )
+        )
+
+    return URLScanData(enabled=True, results=findings, malicious_count=malicious_count)
+
+
+def parse_vt_domain(raw: Optional[dict], domain: str) -> VirusTotalDomainData:
+    if not raw:
+        return VirusTotalDomainData(enabled=False)
+    attr = raw.get("attributes", {}) or {}
+    parts = domain.split(".")
+    return VirusTotalDomainData(
+        enabled=True,
+        reputation=attr.get("reputation"),
+        last_analysis_stats=attr.get("last_analysis_stats"),
+        last_analysis_date=attr.get("last_analysis_date"),
+        categories=vt_categories(attr),
+        registrar=attr.get("registrar"),
+        tld=parts[-1] if len(parts) >= 2 else None,
+        whois=attr.get("whois"),
+        raw=raw,
+    )
+
+
 async def enrich_domain_value(domain: str) -> DomainEnrichResponse:
     """
     Enrich a single domain and return full enrichment + risk.
@@ -83,75 +137,14 @@ async def enrich_domain_value(domain: str) -> DomainEnrichResponse:
 
     # ---- URLScan ----
     urlscan_raw = await async_retry(lambda: search_urlscan_domain(domain), attempts=3, base_delay=0.8)
-    findings: List[URLScanFinding] = []
-    malicious_count = 0
-
-    if urlscan_raw and "results" in urlscan_raw:
-        for item in urlscan_raw["results"]:
-            task = item.get("task", {}) or {}
-            page = item.get("page", {}) or {}
-            verdicts = item.get("verdicts", {}) or {}
-            malicious = False
-
-            overall = verdicts.get("overall", {}) or {}
-            if overall.get("malicious") or (overall.get("score", 0) > 0):
-                malicious = True
-                malicious_count += 1
-
-            findings.append(
-                URLScanFinding(
-                    task_url=task.get("url"),
-                    page_url=page.get("url"),
-                    status=task.get("status"),
-                    tags=item.get("tags", []),
-                    malicious=malicious,
-                    raw=item,
-                )
-            )
-
-    urlscan = URLScanData(
-        enabled=True if urlscan_raw else False,
-        results=findings,
-        malicious_count=malicious_count,
-    )
+    urlscan = parse_urlscan(urlscan_raw)
 
     # ---- VirusTotal (Domain) ----
     vt_raw =  await async_retry(lambda: fetch_vt_domain(domain), attempts=3, base_delay=0.8)
-    if vt_raw:
-        attr = vt_raw.get("attributes", {}) if isinstance(vt_raw, dict) else {}
-        cats = attr.get("categories")
-        if isinstance(cats, dict):
-            categories = list(cats.keys())
-        elif isinstance(cats, list):
-            categories = cats
-        else:
-            categories = []
-
-        tld = None
-        parts = domain.split(".")
-        if len(parts) >= 2:
-            tld = parts[-1]
-
-        vt = VirusTotalDomainData(
-            enabled=True,
-            reputation=attr.get("reputation"),
-            last_analysis_stats=attr.get("last_analysis_stats"),
-            last_analysis_date=attr.get("last_analysis_date"),
-            categories=categories,
-            registrar=attr.get("registrar"),
-            tld=tld,
-            whois=attr.get("whois"),
-            raw=vt_raw,
-        )
-    else:
-        vt = VirusTotalDomainData(enabled=False)
+    vt = parse_vt_domain(vt_raw, domain)
 
     # ---- Risk ----
-    risk = compute_domain_risk(whois=whois, dns=dns, urlscan=urlscan, vt=vt)
-
-    meta: dict[str, Any] = {
-        # internal use; pipeline can override or ignore
-    }
+    risk = compute_domain_risk(whois=whois, dns=dns, urlscan=urlscan, vt=vt, domain=domain)
 
     return DomainEnrichResponse(
         ioc_type="domain",

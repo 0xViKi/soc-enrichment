@@ -9,6 +9,22 @@ from app.schemas.correlation import (
 )
 from app.services.events.event_store_service import event_store_service
 
+# Substrings of vendor categories (VirusTotal domain categories etc.) that
+# indicate a threat. Anything else ("search engines and portals",
+# "information technology", ...) is a neutral classification, not a TI hit.
+MALICIOUS_CATEGORY_KEYWORDS = (
+    "phish", "malware", "malicious", "spam", "scam", "fraud", "botnet",
+    "command and control", "c2", "c&c", "ransomware", "exploit", "spyware",
+    "suspicious", "compromised", "cryptomining",
+)
+
+
+def is_malicious_category(category: object) -> bool:
+    if not category:
+        return False
+    text = str(category).lower()
+    return any(k in text for k in MALICIOUS_CATEGORY_KEYWORDS)
+
 
 class CorrelationEngine:
     """
@@ -428,6 +444,8 @@ class CorrelationEngine:
             ctx = domain_ti.get(d) or {}
             vt_bad = bool(ctx.get("vt_malicious"))
             category = ctx.get("category")
+            if not is_malicious_category(category):
+                category = None
 
             if not vt_bad and not category:
                 continue

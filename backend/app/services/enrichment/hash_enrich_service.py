@@ -23,6 +23,56 @@ async def _safe_fetch_vt(hash_value: str) -> tuple[Optional[dict], Optional[str]
         logger.warning("VT file lookup failed for %s: %s", hash_value, msg)
         return None, msg
 
+def parse_vt_file(raw: Optional[dict]) -> VTData:
+    """Normalize a VT v3 /files/{hash} `data` object."""
+    if not raw:
+        return VTData(enabled=False)
+
+    attr = raw.get("attributes", {}) or {}
+    stats = attr.get("last_analysis_stats", {}) or {}
+    vt_stats = VTRawStats(
+        harmless=stats.get("harmless", 0),
+        malicious=stats.get("malicious", 0),
+        suspicious=stats.get("suspicious", 0),
+        undetected=stats.get("undetected", 0),
+        timeout=stats.get("timeout", 0),
+    )
+    total = (
+        vt_stats.harmless + vt_stats.malicious + vt_stats.suspicious
+        + vt_stats.undetected + vt_stats.timeout
+    )
+    det_ratio = (vt_stats.malicious + vt_stats.suspicious) / total if total else 0.0
+
+    ptc = attr.get("popular_threat_classification") or {}
+    sigma = attr.get("sigma_analysis_stats")
+
+    return VTData(
+        enabled=True,
+        sha256=attr.get("sha256"),
+        md5=attr.get("md5"),
+        sha1=attr.get("sha1"),
+        type_description=attr.get("type_description"),
+        type_tag=attr.get("type_tag"),
+        tags=attr.get("tags", []) or [],
+        size=attr.get("size"),
+        names=attr.get("names", []) or [],
+        last_analysis_stats=vt_stats,
+        last_analysis_date=(
+            str(attr["last_analysis_date"]) if attr.get("last_analysis_date") else None
+        ),
+        first_submission_date=(
+            str(attr["first_submission_date"]) if attr.get("first_submission_date") else None
+        ),
+        reputation=attr.get("reputation"),
+        threat_label=ptc.get("suggested_threat_label"),
+        crowdsourced_yara_count=len(attr.get("crowdsourced_yara_results") or []),
+        sigma_analysis_stats=sigma if isinstance(sigma, dict) else None,
+        raw=raw,
+        detection_ratio=det_ratio,
+        detection_percentage=det_ratio * 100.0,
+    )
+
+
 async def enrich_hash_value(hash_value: str) -> HashEnrichResponse:
     """
     Enrich a single hash (file) and return VT + risk.
@@ -30,53 +80,7 @@ async def enrich_hash_value(hash_value: str) -> HashEnrichResponse:
     hash_value = hash_value.strip().lower()
 
     vt_raw, vt_err = await _safe_fetch_vt(hash_value)
-    if vt_raw:
-        attr = vt_raw.get("attributes", {}) or {}
-
-        stats = attr.get("last_analysis_stats", {}) or {}
-        vt_stats = VTRawStats(
-            harmless=stats.get("harmless", 0),
-            malicious=stats.get("malicious", 0),
-            suspicious=stats.get("suspicious", 0),
-            undetected=stats.get("undetected", 0),
-            timeout=stats.get("timeout", 0),
-        )
-
-        total = (
-            vt_stats.harmless
-            + vt_stats.malicious
-            + vt_stats.suspicious
-            + vt_stats.undetected
-            + vt_stats.timeout
-        )
-        det_ratio = 0.0
-        if total > 0:
-            det_ratio = (vt_stats.malicious + vt_stats.suspicious) / total
-
-        vt_data = VTData(
-            enabled=True,
-            sha256=attr.get("sha256"),
-            md5=attr.get("md5"),
-            sha1=attr.get("sha1"),
-            type_description=attr.get("type_description"),
-            size=attr.get("size"),
-            names=attr.get("names", []) or [],
-            last_analysis_stats=vt_stats,
-            last_analysis_date=(
-                attr.get("last_analysis_date")
-                and str(attr.get("last_analysis_date"))
-            ),
-            first_submission_date=(
-                attr.get("first_submission_date")
-                and str(attr.get("first_submission_date"))
-            ),
-            reputation=attr.get("reputation"),
-            raw=vt_raw,
-            detection_ratio=det_ratio,
-            detection_percentage=det_ratio * 100.0 if det_ratio else 0.0,
-        )
-    else:
-        vt_data = VTData(enabled=False)
+    vt_data = parse_vt_file(vt_raw)
 
     risk = compute_hash_risk(vt=vt_data)
 

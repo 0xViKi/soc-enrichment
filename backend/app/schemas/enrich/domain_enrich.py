@@ -58,12 +58,20 @@ class DomainRiskFactor(BaseModel):
     weight: float
     value: float    # 0–100
     contribution: float
+    detail: Optional[str] = None
 
 
 class DomainRiskScore(BaseModel):
     score: int
+    # low | medium | high | critical, plus:
+    #   "unknown" - no primary threat-intel source returned data
+    #   "info"    - not scored (e.g. private / reserved IP)
     severity: str
     factors: list[DomainRiskFactor]
+    # How much threat intel backs this score: high | medium | low | none.
+    # Missing providers lower confidence; they never add risk.
+    confidence: str = "high"
+    missing_sources: list[str] = []
 
 
 class DomainEnrichRequest(BaseModel):

@@ -88,3 +88,18 @@ async def fetch_vt_domain(domain: str) -> Optional[dict[str, Any]]:
             return data.get("data")
     except Exception:
         return None
+
+
+def vt_categories(attr: dict[str, Any]) -> list[str]:
+    """
+    VT returns `categories` as {vendor_name: category}. The *values* are the
+    categories; the keys are only the vendors that supplied them.
+    """
+    cats = attr.get("categories")
+    if isinstance(cats, dict):
+        values = [str(v).strip().lower() for v in cats.values() if v]
+    elif isinstance(cats, list):
+        values = [str(v).strip().lower() for v in cats if v]
+    else:
+        values = []
+    return list(dict.fromkeys(values))  # dedupe, keep order

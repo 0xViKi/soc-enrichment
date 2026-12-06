@@ -6,7 +6,7 @@ from app.schemas.events import EventIngestRequest, EventIngestResponse, IOCBundl
 from app.schemas.correlation import CorrelationInput, CorrelationVerdict
 
 from app.services.events.event_store_service import event_store_service
-from app.services.correlation.correlation_engine import correlation_engine
+from app.services.correlation.correlation_engine import correlation_engine, is_malicious_category
 from app.services.alerting.alert_dispatcher import dispatch_alerts
 
 # Enrichment services
@@ -125,14 +125,14 @@ class EventPipelineService:
                 sev = getattr(risk, "severity", "") or ""
                 vt_malicious = str(sev).lower() in ("high", "critical")
 
+            # Only a threat-related category is passed on; neutral categories
+            # ("search engines and portals", ...) must not raise a finding.
             category = None
-            # VirusTotal domain categories is typically a list or dict of tags
             if vt is not None:
-                cats = getattr(vt, "categories", None)
-                if isinstance(cats, list) and cats:
-                    category = cats[0]
-                elif isinstance(cats, dict) and cats:
-                    category = list(cats.keys())[0]
+                category = next(
+                    (c for c in (vt.categories or []) if is_malicious_category(c)),
+                    None,
+                )
 
             ti_domains[d_value] = {
                 "vt_malicious": vt_malicious,
