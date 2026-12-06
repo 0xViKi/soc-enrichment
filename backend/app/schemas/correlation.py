@@ -1,5 +1,5 @@
 # backend/app/schemas/correlation.py
-from typing import List, Optional, Dict
+from typing import List, Dict
 from pydantic import BaseModel
 from datetime import datetime
 

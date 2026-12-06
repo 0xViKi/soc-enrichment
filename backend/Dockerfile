@@ -6,23 +6,22 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# System deps (curl for installing poetry)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl \
- && rm -rf /var/lib/apt/lists/*
-
 # Install Poetry
 RUN pip install --no-cache-dir "poetry==$POETRY_VERSION"
 
 # Copy dependency metadata
 COPY pyproject.toml /app/
 
-# Install dependencies into the system env (no virtualenv)
+# Install runtime dependencies into the system env (no virtualenv, no dev deps)
 RUN poetry config virtualenvs.create false \
- && poetry install --no-interaction --no-ansi --no-root
+ && poetry install --no-interaction --no-ansi --no-root --only main
 
 # Copy app code
 COPY app /app/app
+
+# Run as an unprivileged user
+RUN useradd --system --uid 10001 --no-create-home appuser
+USER appuser
 
 EXPOSE 8000
 

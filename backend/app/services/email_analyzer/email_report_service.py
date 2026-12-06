@@ -4,14 +4,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Tuple, Optional
 import uuid
-import logging,json
+import logging
 
 from fastapi import UploadFile
 
 from app.schemas.enrich.email_enrich import EmailAttachment
 from app.services.email_analyzer.email_analysis_service import analyze_email_pipeline
 
-logger = logging.getLogger("email_report_debug")
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -90,27 +90,6 @@ async def build_email_report(file: UploadFile) -> EmailReportData:
     Route should only inject `request` and call TemplateResponse.
     """
     data = await analyze_email_pipeline(file)
-
-    # DEBUG PURPOSE
-    # try:
-    #     att_list = [(a.filename, (a.hashes.model_dump() if a.hashes else None)) for a in data.attachments]
-    #     logger.warning("EMAIL_REPORT DEBUG: attachments=%s", att_list)
-    # except Exception:
-    #     logger.warning("EMAIL_REPORT DEBUG: attachments dump failed")
-
-    # try:
-    #     # dump enrichment attachments from bundle
-    #     e_atts = getattr(data.enrichment, "attachments", []) or []
-    #     simplified = []
-    #     for e in e_atts:
-    #         # e.enrichment may be dict
-    #         enr = getattr(e, "enrichment", None)
-    #         keys = list(enr.keys()) if isinstance(enr, dict) else type(enr).__name__
-    #         simplified.append({"hash_value": getattr(e, "hash_value", None), "enrichment_keys": keys})
-    #     logger.warning("EMAIL_REPORT DEBUG: enrichment.attachments=%s", simplified)
-    # except Exception as ex:
-    #     logger.exception("EMAIL_REPORT DEBUG: enrichment attachments inspect failed: %s", ex)
-
 
     attachment_pairs = _pair_attachments_with_enrichment(data.attachments, data.enrichment)
     timeline = _build_timeline(data.header, data.attachments, data.enrichment)

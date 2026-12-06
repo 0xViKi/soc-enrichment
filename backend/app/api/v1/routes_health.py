@@ -8,10 +8,7 @@ router = APIRouter()
 @router.get("/health", tags=["health"])
 async def health_check() -> dict:
     """
-    Simple liveness / readiness check.
+    Simple liveness check. Public, so it deliberately returns no
+    configuration details.
     """
-    return {
-        "status": "ok",
-        "service": settings.APP_NAME,
-        "environment": settings.ENVIRONMENT,
-    }
+    return {"status": "ok", "service": settings.APP_NAME}

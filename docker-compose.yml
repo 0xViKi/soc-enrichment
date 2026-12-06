@@ -7,43 +7,75 @@ services:
     env_file:
       - .env
     ports:
+      # The API requires an X-API-Key (API_KEYS in .env). Change to
+      # "127.0.0.1:8000:8000" if only local tools need to reach it.
       - "8000:8000"
     depends_on:
-      - db
+      db:
+        condition: service_healthy
+      eml-analyzer:
+        condition: service_started
     networks:
       - soc-net
+    restart: unless-stopped
 
   db:
     image: postgres:16
     container_name: soc-db
     environment:
-      POSTGRES_DB: soc_enrich
-      POSTGRES_USER: soc_user
-      POSTGRES_PASSWORD: soc_password
+      POSTGRES_DB: ${POSTGRES_DB:-soc_enrich}
+      POSTGRES_USER: ${POSTGRES_USER:-soc_user}
+      # Required: no default password.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - db_data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
+    # Not published on the host. For local debugging, temporarily add:
+    #   ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     networks:
       - soc-net
+    restart: unless-stopped
+
+  # Self-hosted EML analyzer (https://github.com/ninoseki/eml_analyzer).
+  # Uploaded emails are parsed here instead of on a public third-party
+  # service. Internal only: not published on the host.
+  # "latest" includes SpamAssassin; use "latest-slim" for a smaller image.
+  eml-analyzer:
+    image: ghcr.io/ninoseki/eml_analyzer:latest
+    container_name: soc-eml-analyzer
+    # The analyzer can do its own VirusTotal / urlscan lookups if given keys
+    # (VIRUSTOTAL_API_KEY, URLSCAN_API_KEY). Not passed by default: the
+    # backend already enriches the extracted IOCs.
+    networks:
+      - soc-net
+    restart: unless-stopped
 
   n8n:
     image: n8nio/n8n:latest
     container_name: soc-n8n
     ports:
-      - "5678:5678"
+      # Localhost only. n8n asks you to create the owner account on first
+      # visit - do that immediately. Put it behind a reverse proxy with TLS
+      # before exposing it beyond this machine.
+      - "127.0.0.1:5678:5678"
     environment:
-      - N8N_BASIC_AUTH_ACTIVE=false
-      - N8N_HOST=n8n
+      - N8N_HOST=localhost
       - N8N_PORT=5678
       - N8N_PROTOCOL=http
       - GENERIC_TIMEZONE=Australia/Melbourne
+      # Encrypts credentials stored in n8n (e.g. the backend API key).
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:?Set N8N_ENCRYPTION_KEY in .env}
     volumes:
       - n8n_data:/home/node/.n8n
     networks:
       - soc-net
     depends_on:
       - backend
+    restart: unless-stopped
 
 volumes:
   db_data:

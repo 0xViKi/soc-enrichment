@@ -1,7 +1,8 @@
-from fastapi import APIRouter, UploadFile, File, HTTPException, Request
+from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
+from app.api.v1.email_errors import email_http_error
 from app.services.email_analyzer.email_report_service import build_email_report
 
 router = APIRouter(prefix="/email", tags=["email-report"])
@@ -16,7 +17,6 @@ async def email_report(request: Request, file: UploadFile = File(...)) -> HTMLRe
     try:
         report = await build_email_report(file)
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"EML analyzer error: {e}")
+        raise email_http_error(e) from e
 
-    context = {"request": request, **report.context}
-    return templates.TemplateResponse(report.template_name, context)
+    return templates.TemplateResponse(request, report.template_name, report.context)

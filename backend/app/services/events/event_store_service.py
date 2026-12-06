@@ -58,7 +58,7 @@ class EventStoreService:
                 event_type=payload.event_type,
                 occurred_at=occurred_at,
                 description=payload.description,
-                iocs=payload.iocs.dict(),
+                iocs=payload.iocs.model_dump(),
                 raw_event=payload.raw_event,
                 created_at=datetime.utcnow(),
             )
