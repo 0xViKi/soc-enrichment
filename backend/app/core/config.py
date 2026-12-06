@@ -21,8 +21,12 @@ class Settings(BaseSettings):
     # Open Source EML Analyzer Endpoint
     EML_ANALYZER_URL: str = "https://eml-analyzer.herokuapp.com/api/analyze/file"
 
-    # Internal API base (for self-calls from email → enrichment)
-    INTERNAL_API_BASE_URL: str = "http://localhost:8000/api/v1"
+    # Enrichment
+    # Cache TTL for IOC enrichment results (seconds); 0 disables the cache.
+    ENRICHMENT_CACHE_TTL_SECONDS: int = 3600
+    ENRICHMENT_CACHE_MAX_ENTRIES: int = 10000
+    # Max IOCs enriched at the same time within one batch (event / email).
+    ENRICHMENT_CONCURRENCY: int = 5
 
     # Alerting / Webhooks
     SLACK_ALERT_WEBHOOK_URL: str | None = None

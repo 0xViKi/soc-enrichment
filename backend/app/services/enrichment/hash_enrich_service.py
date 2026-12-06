@@ -9,19 +9,11 @@ from app.schemas.enrich.hash_enrich import (
 )
 from app.services.enrichment.core_service.vt_service import fetch_vt_file
 from app.services.risk_scoring.hash_risk import compute_hash_risk
-from app.services.enrichment.core_service.retry import async_retry
+from app.services.enrichment.core_service.retry import guarded_call
+from app.services.enrichment.cache import enrichment_cache, gather_limited
 
 logger = logging.getLogger(__name__)
 
-
-async def _safe_fetch_vt(hash_value: str) -> tuple[Optional[dict], Optional[str]]:
-    try:
-        vt = await async_retry(lambda: fetch_vt_file(hash_value), attempts=3, base_delay=0.8)
-        return vt, None
-    except Exception as e:
-        msg = f"{type(e).__name__}: {e}"
-        logger.warning("VT file lookup failed for %s: %s", hash_value, msg)
-        return None, msg
 
 def parse_vt_file(raw: Optional[dict]) -> VTData:
     """Normalize a VT v3 /files/{hash} `data` object."""
@@ -73,44 +65,27 @@ def parse_vt_file(raw: Optional[dict]) -> VTData:
     )
 
 
-async def enrich_hash_value(hash_value: str) -> HashEnrichResponse:
-    """
-    Enrich a single hash (file) and return VT + risk.
-    """
-    hash_value = hash_value.strip().lower()
-
-    vt_raw, vt_err = await _safe_fetch_vt(hash_value)
+async def _enrich_hash_uncached(hash_value: str) -> HashEnrichResponse:
+    meta: dict[str, Any] = {"errors": {}}
+    vt_raw = await guarded_call(meta, "virustotal", lambda: fetch_vt_file(hash_value), base_delay=0.8)
     vt_data = parse_vt_file(vt_raw)
-
-    risk = compute_hash_risk(vt=vt_data)
-
-    meta: dict[str, Any] = {
-        "errors": {}
-    }
-
-    if vt_err:
-        meta["errors"]["virustotal"] = vt_err
 
     return HashEnrichResponse(
         ioc_type="hash",
         value=hash_value,
         vt=vt_data,
-        risk=risk,
+        risk=compute_hash_risk(vt=vt_data),
         meta=meta,
     )
 
 
+async def enrich_hash_value(hash_value: str) -> HashEnrichResponse:
+    """Enrich a single file hash (cached) and return VT data + risk."""
+    value = hash_value.strip().lower()
+    return await enrichment_cache.get_or_fetch("hash", value, lambda: _enrich_hash_uncached(value))
+
+
 async def enrich_hashes(hashes: list[str]) -> list[HashEnrichResponse]:
-    """
-    Batch wrapper for pipeline.
-    """
-    results: list[HashEnrichResponse] = []
-    seen = set()
-    for h in hashes:
-        h_norm = h.strip().lower()
-        if not h_norm or h_norm in seen:
-            continue
-        seen.add(h_norm)
-        res = await enrich_hash_value(h_norm)
-        results.append(res)
-    return results
+    """Batch enrichment for pipeline use (concurrent, bounded, de-duplicated)."""
+    unique = list(dict.fromkeys(h.strip().lower() for h in hashes if h and h.strip()))
+    return list(await gather_limited(unique, enrich_hash_value))

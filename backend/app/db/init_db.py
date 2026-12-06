@@ -9,11 +9,12 @@ from app.db.base_class import Base
 from app import models  # noqa: F401
 
 
-# Columns added after the first release. create_all() only creates missing
+# Columns / indexes added after the first release. create_all() only creates missing
 # tables, never missing columns, so existing databases need these explicitly.
 # TODO: replace with Alembic migrations.
-_ADDED_COLUMNS = [
+_SCHEMA_UPDATES = [
     "ALTER TABLE events ADD COLUMN IF NOT EXISTS enrichment JSONB",
+    "CREATE INDEX IF NOT EXISTS ix_events_iocs_gin ON events USING gin (iocs)",
 ]
 
 
@@ -24,5 +25,5 @@ def init_db() -> None:
     """
     Base.metadata.create_all(bind=engine)
     with engine.begin() as conn:
-        for stmt in _ADDED_COLUMNS:
+        for stmt in _SCHEMA_UPDATES:
             conn.execute(text(stmt))

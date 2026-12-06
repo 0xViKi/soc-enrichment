@@ -1,5 +1,6 @@
 # backend/app/services/events/event_pipeline_service.py
 
+import asyncio
 from typing import Any, Dict, List, Optional
 
 from app.schemas.correlation import CorrelationInput, CorrelationVerdict
@@ -133,9 +134,13 @@ class EventPipelineService:
     async def process_ingested_event(
         self, payload: EventIngestRequest
     ) -> EventIngestResponse:
+        # Database work and correlation (which queries the database) are
+        # synchronous SQLAlchemy calls; run them in worker threads so they
+        # never block the event loop.
+
         # 1) Store the event
-        event_id = event_store_service.store_event(payload)
-        event_dict = event_store_service.get_event(event_id)
+        event_id = await asyncio.to_thread(event_store_service.store_event, payload)
+        event_dict = await asyncio.to_thread(event_store_service.get_event, event_id)
 
         # 2) Extract IOCs
         iocs: IOCBundle = payload.iocs
@@ -148,14 +153,19 @@ class EventPipelineService:
         domains = _norm_set(domains_to_enrich)
         hashes = _norm_set(iocs.hashes)
 
-        # 3) Enrichment
-        ip_results = await enrich_ips(all_ips) if all_ips else []
-        domain_results = await enrich_domains(domains) if domains else []
-        hash_results = await enrich_hashes(hashes) if hashes else []
+        # 3) Enrichment - all IOC types concurrently (each batch is bounded)
+        async def _none() -> list:
+            return []
+
+        ip_results, domain_results, hash_results = await asyncio.gather(
+            enrich_ips(all_ips) if all_ips else _none(),
+            enrich_domains(domains) if domains else _none(),
+            enrich_hashes(hashes) if hashes else _none(),
+        )
 
         # 4) Enrichment block, stored separately from raw_event
         enrichment = build_enrichment_context(ip_results, domain_results, hash_results)
-        event_store_service.update_event_enrichment(event_id, enrichment)
+        await asyncio.to_thread(event_store_service.update_event_enrichment, event_id, enrichment)
         event_dict["enrichment"] = enrichment
 
         # 5) Correlation
@@ -165,10 +175,10 @@ class EventPipelineService:
             raw_event=payload.raw_event or {},
             enrichment=enrichment,
         )
-        verdict: CorrelationVerdict = correlation_engine.correlate_event(ci)
+        verdict: CorrelationVerdict = await asyncio.to_thread(correlation_engine.correlate_event, ci)
 
         # 6) Alerts
-        dispatch_alerts(verdict, event_dict)
+        await dispatch_alerts(verdict, event_dict)
 
         # 7) Response
         return EventIngestResponse(

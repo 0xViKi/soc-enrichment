@@ -1,5 +1,5 @@
 # backend/app/models/event_record.py
-from sqlalchemy import Column, String, DateTime
+from sqlalchemy import Column, DateTime, Index, String
 from sqlalchemy.dialects.postgresql import JSONB
 from datetime import datetime
 from app.db.base_class import Base  # or wherever your Base is
@@ -25,3 +25,9 @@ class EventRecord(Base):
     enrichment = Column(JSONB, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+    __table_args__ = (
+        # Speeds up JSONB containment lookups used by correlation
+        # (iocs -> 'src_ips' @> '["1.2.3.4"]').
+        Index("ix_events_iocs_gin", "iocs", postgresql_using="gin"),
+    )

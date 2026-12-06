@@ -1,14 +1,26 @@
 # backend/app/services/events/event_store_service.py
 
-from typing import Dict, List
-from datetime import datetime
+from typing import Dict, List, Optional
+from datetime import datetime, timezone
 import uuid
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.schemas.events import EventIngestRequest
 from app.models.event_record import EventRecord
 from app.db.session import SessionLocal   # your DB session factory
+
+
+def _to_naive_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """
+    The events table stores naive UTC timestamps. Convert timezone-aware
+    input (e.g. "2026-12-01T10:00:00+11:00") to UTC first; otherwise the
+    offset is lost and time-window correlation is off by hours.
+    """
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 class EventStoreService:
@@ -35,7 +47,7 @@ class EventStoreService:
         db = self._get_db()
         try:
             event_id = str(uuid.uuid4())
-            occurred_at = payload.occurred_at or datetime.utcnow()
+            occurred_at = _to_naive_utc(payload.occurred_at) or datetime.utcnow()
 
             record = EventRecord(
                 id=event_id,
@@ -123,6 +135,32 @@ class EventStoreService:
                     }
                 )
             return out
+        finally:
+            db.close()
+
+    # --------------------------------------------------------
+    # Correlation queries
+    # --------------------------------------------------------
+    def count_events_with_src_ip(
+        self,
+        ip: str,
+        since: datetime,
+        event_type: Optional[str] = None,
+    ) -> int:
+        """
+        Count events since `since` (naive UTC, by occurred_at) whose
+        iocs.src_ips contains `ip`. Runs in the database (JSONB containment,
+        GIN-indexed) instead of scanning recent events in Python.
+        """
+        db = self._get_db()
+        try:
+            q = db.query(func.count(EventRecord.id)).filter(
+                EventRecord.occurred_at >= since,
+                EventRecord.iocs["src_ips"].contains([ip]),
+            )
+            if event_type is not None:
+                q = q.filter(EventRecord.event_type == event_type)
+            return int(q.scalar() or 0)
         finally:
             db.close()
 

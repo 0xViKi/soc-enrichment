@@ -116,6 +116,14 @@ def fake_store(monkeypatch):
         def update_event_enrichment(self, eid, enrichment):
             events[eid]["enrichment"] = enrichment
 
+        def count_events_with_src_ip(self, ip, since, event_type=None):
+            return sum(
+                1 for e in events.values()
+                if e["occurred_at"] >= since
+                and ip in (e["iocs"].get("src_ips") or [])
+                and (event_type is None or e["event_type"] == event_type)
+            )
+
     store = Store()
     monkeypatch.setattr(pipeline_module, "event_store_service", store)
     monkeypatch.setattr(ce_module, "event_store_service", store)
@@ -147,7 +155,10 @@ def fake_enrichment(monkeypatch):
 @pytest.fixture
 def alerts(monkeypatch):
     sent = []
-    monkeypatch.setattr(pipeline_module, "dispatch_alerts", lambda verdict, event: sent.append((verdict, event)))
+    async def fake_dispatch(verdict, event):
+        sent.append((verdict, event))
+
+    monkeypatch.setattr(pipeline_module, "dispatch_alerts", fake_dispatch)
     return sent
 
 

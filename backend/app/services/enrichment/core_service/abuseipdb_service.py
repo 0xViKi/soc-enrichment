@@ -1,35 +1,28 @@
 from typing import Any, Optional
 
-import httpx
-
 from app.core.config import settings
-
+from app.services.enrichment.core_service.http_client import get_http_client
 
 BASE_URL = "https://api.abuseipdb.com/api/v2/check"
 
 
 async def fetch_abuseipdb(ip: str) -> Optional[dict[str, Any]]:
     """
-    Call AbuseIPDB check endpoint.
-    Returns raw JSON data or None if disabled / failed.
+    Call the AbuseIPDB check endpoint.
+
+    Returns the `data` object, or None when no API key is configured.
+    Raises on network / HTTP errors so the caller can retry and record them.
     """
     api_key = settings.ABUSEIPDB_API_KEY
     if not api_key:
         return None
 
-    headers = {"Key": api_key, "Accept": "application/json"}
-    params = {
-        "ipAddress": ip,
-        "maxAgeInDays": 90,
-        "verbose": True,
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(BASE_URL, headers=headers, params=params)
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("data") or data
-    except Exception:
-        # For lab use, just swallow and return None; you can log later
-        return None
+    resp = await get_http_client().get(
+        BASE_URL,
+        headers={"Key": api_key, "Accept": "application/json"},
+        params={"ipAddress": ip, "maxAgeInDays": 90, "verbose": "true"},
+        timeout=10.0,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data.get("data") or data

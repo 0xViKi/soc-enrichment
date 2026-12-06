@@ -95,16 +95,14 @@ class CorrelationEngine:
         enrichment = ci.enrichment or {}
         now = datetime.utcnow()
 
-        recent_events = event_store_service.list_events(limit=500)
-
         findings: List[CorrelationFinding] = []
 
         # 1) Network / host based
         findings.extend(
-            self._rule_repeated_ip_activity(event, iocs, recent_events, now)
+            self._rule_repeated_ip_activity(event, iocs, now)
         )
         findings.extend(
-            self._rule_ssh_bruteforce(event, iocs, recent_events, now)
+            self._rule_ssh_bruteforce(event, iocs, now)
         )
 
         # 2) Domain / DNS based (new domain)
@@ -177,28 +175,19 @@ class CorrelationEngine:
         self,
         event: dict,
         iocs: dict,
-        recent_events: List[dict],
         now: datetime,
     ) -> List[CorrelationFinding]:
         findings: List[CorrelationFinding] = []
 
-        src_ips = iocs.get("src_ips") or []
+        src_ips = sorted({str(ip).strip() for ip in (iocs.get("src_ips") or []) if ip})
         if not src_ips:
             return findings
 
         window_start = now - timedelta(minutes=self.REPEAT_IP_WINDOW_MINUTES)
 
         for ip in src_ips:
-            count = 0
-            for ev in recent_events:
-                occurred_at = ev.get("occurred_at")
-                if isinstance(occurred_at, datetime) and occurred_at < window_start:
-                    continue
-
-                ev_iocs = ev.get("iocs") or {}
-                ev_src_ips = ev_iocs.get("src_ips") or []
-                if ip in ev_src_ips:
-                    count += 1
+            # Counted in the database (includes the current event).
+            count = event_store_service.count_events_with_src_ip(ip, since=window_start)
 
             if count <= 1:
                 continue
@@ -237,7 +226,6 @@ class CorrelationEngine:
         self,
         event: dict,
         iocs: dict,
-        recent_events: List[dict],
         now: datetime,
     ) -> List[CorrelationFinding]:
         findings: List[CorrelationFinding] = []
@@ -246,26 +234,16 @@ class CorrelationEngine:
         if event_type != "ssh_fail":
             return findings
 
-        src_ips = iocs.get("src_ips") or []
+        src_ips = sorted({str(ip).strip() for ip in (iocs.get("src_ips") or []) if ip})
         if not src_ips:
             return findings
 
         window_start = now - timedelta(minutes=self.BRUTEFORCE_WINDOW_MINUTES)
 
         for ip in src_ips:
-            attempts = 0
-            for ev in recent_events:
-                occurred_at = ev.get("occurred_at")
-                if isinstance(occurred_at, datetime) and occurred_at < window_start:
-                    continue
-
-                if ev.get("event_type") != "ssh_fail":
-                    continue
-
-                ev_iocs = ev.get("iocs") or {}
-                ev_src_ips = ev_iocs.get("src_ips") or []
-                if ip in ev_src_ips:
-                    attempts += 1
+            attempts = event_store_service.count_events_with_src_ip(
+                ip, since=window_start, event_type="ssh_fail"
+            )
 
             if attempts <= 1:
                 continue

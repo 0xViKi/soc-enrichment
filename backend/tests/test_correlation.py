@@ -18,8 +18,17 @@ def store(monkeypatch):
     def list_events(limit=50):
         return sorted(events.values(), key=lambda e: e["created_at"], reverse=True)[:limit]
 
+    def count_events_with_src_ip(ip, since, event_type=None):
+        return sum(
+            1 for e in events.values()
+            if e["occurred_at"] >= since
+            and ip in (e["iocs"].get("src_ips") or [])
+            and (event_type is None or e["event_type"] == event_type)
+        )
+
     monkeypatch.setattr(ce_module.event_store_service, "get_event", get_event)
     monkeypatch.setattr(ce_module.event_store_service, "list_events", list_events)
+    monkeypatch.setattr(ce_module.event_store_service, "count_events_with_src_ip", count_events_with_src_ip)
     return events
 
 

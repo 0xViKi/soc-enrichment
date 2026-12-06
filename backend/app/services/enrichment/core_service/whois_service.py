@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -96,3 +97,11 @@ def normalize_whois(domain: str) -> dict[str, Any]:
         "domain_age_days": age_days,
         "privacy_protected": privacy,
     }
+
+
+async def normalize_whois_async(domain: str) -> dict[str, Any]:
+    """
+    Non-blocking wrapper: python-whois uses blocking sockets (and can take
+    several seconds), so run it in a worker thread.
+    """
+    return await asyncio.to_thread(normalize_whois, domain)

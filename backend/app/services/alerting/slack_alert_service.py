@@ -1,24 +1,27 @@
 # backend/app/services/alerting/slack_alert_service.py
 import logging
-import requests
 
 from app.schemas.correlation import CorrelationVerdict
 from app.core.config import settings
 from fastapi.encoders import jsonable_encoder
 
+from app.services.enrichment.core_service.http_client import get_http_client
+
 logger = logging.getLogger(__name__)
 
-SLACK_WEBHOOK_URL = settings.SLACK_ALERT_WEBHOOK_URL
+
+ALERT_TIMEOUT_SECONDS = 5.0
 
 
-def send_slack_alert(verdict: CorrelationVerdict, event: dict) -> None:
+async def send_slack_alert(verdict: CorrelationVerdict, event: dict) -> None:
     """
     Simple Slack alert sender using Incoming Webhook URL.
 
     Configure env:
       SLACK_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/...
     """
-    if not SLACK_WEBHOOK_URL:
+    url = settings.SLACK_ALERT_WEBHOOK_URL
+    if not url:
         logger.info("Slack webhook URL not configured; skipping Slack alert.")
         return
 
@@ -49,7 +52,7 @@ def send_slack_alert(verdict: CorrelationVerdict, event: dict) -> None:
     json_payload = jsonable_encoder(payload)
 
     try:
-        resp = requests.post(SLACK_WEBHOOK_URL, json=json_payload, timeout=5)
+        resp = await get_http_client().post(url, json=json_payload, timeout=ALERT_TIMEOUT_SECONDS)
         resp.raise_for_status()
     except Exception as exc:
         logger.exception("Failed to send Slack alert: %s", exc)
