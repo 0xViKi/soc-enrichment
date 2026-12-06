@@ -1,312 +1,219 @@
-from datetime import datetime, timedelta
-from typing import Optional, List
+"""
+IP risk scoring.
+
+See ``risk_utils`` for the overall model. Factors and their maximum
+contribution to the 0-100 score:
+
+  strongest_threat_signal   0.70 x max(AbuseIPDB confidence, VT engine score)
+  threat_intel_corroboration 0.15 x min(...)  - only when both sources answered
+  abuse_report_categories   0.10 x category severity (AbuseIPDB category IDs)
+  recent_abuse_reports      0.05 x report volume / recency
+  infrastructure_context    0.10 x Tor exit / hosting provider
+  abuseipdb_whitelisted     halves the score if AbuseIPDB whitelists the IP
+
+Country of origin is deliberately *not* scored: it says little about whether a
+specific address is malicious and produced systematic false positives.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import List, Optional
 
 from app.schemas.enrich.ip_enrich import (
     AbuseIPDBData,
-    IPInfoData,
     DNSData,
-    IPRiskScore,
+    IPInfoData,
     IPRiskFactor,
+    IPRiskScore,
     VirusTotalIPData,
 )
-from app.services.risk_scoring.risk_utils import severity_from_score
+from app.services.risk_scoring.risk_utils import (
+    clamp_score,
+    confidence_from_coverage,
+    severity_from_score,
+    vt_engine_score,
+)
 
-
-# --------------------------------------------------------
-# Helper functions
-# --------------------------------------------------------
-
-HIGH_RISK_COUNTRIES = {
-    "RU", "CN", "KP", "IR", "VN", "NG", "BR", "IN", "RO", "UA"
+# AbuseIPDB category IDs - https://www.abuseipdb.com/categories
+# Active attack / compromise behaviour.
+HIGH_SEVERITY_ABUSE_CATEGORIES = {
+    4: "DDoS Attack",
+    5: "FTP Brute-Force",
+    7: "Phishing",
+    15: "Hacking",
+    16: "SQL Injection",
+    18: "Brute-Force",
+    20: "Exploited Host",
+    21: "Web App Attack",
+    22: "SSH",
+    23: "IoT Targeted",
+}
+# Nuisance / ambiguous behaviour (spam, scanning, proxies, VPNs, bots).
+LOW_SEVERITY_ABUSE_CATEGORIES = {
+    3: "Fraud Orders",
+    6: "Ping of Death",
+    8: "Fraud VoIP",
+    9: "Open Proxy",
+    10: "Web Spam",
+    11: "Email Spam",
+    12: "Blog Spam",
+    13: "VPN IP",
+    14: "Port Scan",
+    17: "Spoofing",
+    19: "Bad Web Bot",
 }
 
-LOW_RISK_COUNTRIES = {
-    "US", "CA", "AU", "GB", "NZ", "DE", "FR", "NL", "SE"
-}
-
-HIGH_RISK_ASNS = {
-    "ovh", "digitalocean", "contabo", "m247", "hetzner",
-    "choopa", "sharktech", "colo", "hostwinds", "linode"
-}
-
-BOTNET_BEHAVIOR = [
-    "ssh brute force",
-    "botnet",
-    "ddos",
-    "c&c",
-    "c2",
-    "malware",
-    "scanner",
-    "ransomware",
-]
+HOSTING_USAGE_TYPES = ("data center", "web hosting", "transit")
 
 
-def _normalize(v, max_v):
-    """Simple normalization 0–100 scaled by max_v."""
-    if not v:
-        return 0.0
-    return min(100.0, (float(v) / max_v) * 100.0)
-
-
-def _abuse_behavior_score(abuse: AbuseIPDBData) -> float:
-    """
-    Check AbuseIPDB categories for high-risk behaviors.
-    If categories are missing, fallback to generic severity.
-    """
-    cats = getattr(abuse, "categories", []) or []
+def _abuse_category_score(abuse: AbuseIPDBData) -> tuple[float, Optional[str]]:
+    cats = set(abuse.categories or [])
     if not cats:
-        return 0.0
+        return 0.0, None
 
-    cats_l = [c.lower() for c in cats]
-    score = 0.0
+    high = sorted(c for c in cats if c in HIGH_SEVERITY_ABUSE_CATEGORIES)
+    if high:
+        score = min(100.0, 70.0 + 10.0 * (len(high) - 1))
+        names = ", ".join(HIGH_SEVERITY_ABUSE_CATEGORIES[c] for c in high)
+        return score, names
 
-    for b in BOTNET_BEHAVIOR:
-        if b in cats_l:
-            score += 30.0
+    low = sorted(c for c in cats if c in LOW_SEVERITY_ABUSE_CATEGORIES)
+    if low:
+        names = ", ".join(LOW_SEVERITY_ABUSE_CATEGORIES[c] for c in low)
+        return 30.0, names
 
-    # Too many categories = high malicious diversity
-    if len(cats_l) >= 4:
-        score += 40.0
-    elif len(cats_l) >= 2:
-        score += 20.0
-
-    return min(score, 100.0)
+    return 0.0, None
 
 
-def _asn_risk_score(ipinfo: IPInfoData) -> float:
-    """
-    High-risk ASN heuristic.
-    """
-    asn_name = (getattr(ipinfo, "asn_name", "") or "").lower()
-    if not asn_name:
-        return 40.0
-
-    for high in HIGH_RISK_ASNS:
-        if high in asn_name:
-            return 90.0
-
-    # If it's a major ISP: lower risk baseline
-    if any(x in asn_name for x in ("comcast", "telstra", "verizon", "rogers")):
-        return 20.0
-
-    # Unknown ASN → moderate risk
-    return 40.0
+def _parse_ts(value: Optional[str]) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
-def _geo_risk_score(ipinfo: IPInfoData) -> float:
-    country = getattr(ipinfo, "country", None)
-    if not country:
-        return 40.0
-
-    if country in HIGH_RISK_COUNTRIES:
-        return 80.0
-    if country in LOW_RISK_COUNTRIES:
-        return 20.0
-
-    return 50.0  # moderate risk for unknowns
-
-
-def _reverse_dns_score(dns: DNSData) -> float:
-    """
-    PTR anomalies—malicious infrastructure often uses:
-    - completely random PTRs
-    - hosting provider PTR with no alignment to sender domain
-    """
-    ptr = getattr(dns, "reverse_dns", None)
-    if not ptr:
-        return 20.0  # unknown PTR → slight risk
-
-    ptr_l = ptr.lower()
-
-    if any(x in ptr_l for x in ("amazonaws", "googleusercontent", "digitalocean", "contaboserver", "ovh")):
-        return 70.0  # cloud PTR used suspiciously
-
-    # Random-looking PTR (long and meaningless)
-    if len(ptr_l) > 25 and any(c.isdigit() for c in ptr_l):
-        return 60.0
-
-    return 20.0
-
-
-def _recent_report_risk(abuse: AbuseIPDBData) -> float:
-    """
-    Weight recent malicious activity more heavily.
-    If AbuseIPDB API provides timestamps per report, even better.
-    """
+def _recent_report_score(abuse: AbuseIPDBData, now: Optional[datetime] = None) -> float:
     total = abuse.total_reports or 0
     if total <= 0:
         return 0.0
 
-    # Normalize up to 100 for 50+ reports
-    base = min(100.0, (total / 50.0) * 100.0)
+    score = min(60.0, total / 50.0 * 60.0)
 
-    # If marked "last reported" recently, escalate:
-    last_report = getattr(abuse, "last_reported_at", None)
-    if last_report:
-        try:
-            dt = datetime.fromisoformat(last_report.replace("Z", "+00:00"))
-            days = (datetime.utcnow() - dt).days
-            if days <= 1:
-                base += 40
-            elif days <= 7:
-                base += 20
-        except:
-            pass
+    last = _parse_ts(abuse.last_reported_at)
+    if last:
+        now = now or datetime.now(timezone.utc)
+        days = (now - last).days
+        if days <= 1:
+            score += 40.0
+        elif days <= 7:
+            score += 20.0
 
-    return min(base, 100.0)
+    return min(score, 100.0)
 
 
-def _ip_freshness_score(ipinfo: IPInfoData) -> float:
-    """
-    Newly assigned IP ranges (recent allocation) tend to be used for fast abuse.
-    Only works if IPInfo provides allocation_date.
-    """
-    alloc = getattr(ipinfo, "allocation_date", None)
-    if not alloc:
-        return 20.0
-
-    try:
-        dt = datetime.fromisoformat(alloc.replace("Z", "+00:00"))
-        days = (datetime.utcnow() - dt).days
-
-        if days <= 7:
-            return 80.0
-        if days <= 30:
-            return 50.0
-        if days <= 180:
-            return 30.0
-        return 10.0
-    except:
-        return 20.0
+def _infrastructure_score(abuse: AbuseIPDBData) -> tuple[float, Optional[str]]:
+    if abuse.is_tor:
+        return 70.0, "Tor exit node"
+    usage = (abuse.usage_type or "").lower()
+    if any(u in usage for u in HOSTING_USAGE_TYPES):
+        return 30.0, f"Hosting / data center ({abuse.usage_type})"
+    return 0.0, None
 
 
-def _vt_detection_score(vt: VirusTotalIPData) -> float:
-    """
-    Use VT last_analysis_stats to derive a 0–100 score based on
-    proportion of malicious engines.
-    """
-    if not vt or not vt.enabled or not vt.last_analysis_stats:
-        return 0.0
-
-    stats = vt.last_analysis_stats or {}
-    malicious = float(stats.get("malicious", 0) or 0)
-    total = float(sum(stats.values()) or 1.0)
-
-    ratio = (malicious / total) * 100.0
-    # Cap at 100
-    return min(100.0, ratio)
+def _factor(name: str, weight: float, value: float, detail: Optional[str] = None) -> IPRiskFactor:
+    return IPRiskFactor(
+        name=name,
+        weight=weight,
+        value=round(value, 2),
+        contribution=round(value * weight, 2),
+        detail=detail,
+    )
 
 
-# --------------------------------------------------------
-# Main Advanced IP Risk Engine
-# --------------------------------------------------------
+def not_scored_ip_risk(reason: str) -> IPRiskScore:
+    """Risk result for IPs that are not looked up (private, loopback, ...)."""
+    return IPRiskScore(
+        score=0,
+        severity="info",
+        factors=[
+            IPRiskFactor(name="not_scored", weight=0.0, value=0.0, contribution=0.0, detail=reason)
+        ],
+        confidence="none",
+        missing_sources=[],
+    )
+
 
 def compute_ip_risk(
     abuse: AbuseIPDBData,
     ipinfo: IPInfoData,
     dns: DNSData,
     vt: VirusTotalIPData | None = None,
+    now: Optional[datetime] = None,
 ) -> IPRiskScore:
+    abuse = abuse or AbuseIPDBData()
+    ipinfo = ipinfo or IPInfoData()
+    dns = dns or DNSData()
+    vt = vt or VirusTotalIPData()
 
-    factors = []
+    missing: List[str] = []
+    if not abuse.enabled:
+        missing.append("abuseipdb")
+    if not vt.enabled:
+        missing.append("virustotal")
+    if not ipinfo.enabled:
+        missing.append("ipinfo")
+    if not dns.enabled or dns.error:
+        missing.append("dns")
 
-    provider_penalty = 0
+    primary: List[tuple[str, float]] = []
+    if abuse.enabled:
+        primary.append(("AbuseIPDB confidence", float(abuse.score or 0)))
+    if vt.enabled:
+        primary.append(("VirusTotal detections", vt_engine_score(vt.last_analysis_stats)))
 
-    # If provider modules are disabled/missing, don't assume clean
-    if not abuse or not getattr(abuse, "enabled", False):
-        provider_penalty += 12
+    factors: List[IPRiskFactor] = []
 
-    if not ipinfo or not getattr(ipinfo, "enabled", False):
-        provider_penalty += 10
+    if primary:
+        best_name, best = max(primary, key=lambda p: p[1])
+        factors.append(_factor("strongest_threat_signal", 0.70, best, best_name))
+        if len(primary) > 1:
+            second = min(v for _, v in primary)
+            factors.append(_factor("threat_intel_corroboration", 0.15, second,
+                                   "Second threat-intel source agrees"))
 
-    if not dns or not getattr(dns, "enabled", False) or getattr(dns, "error", None):
-        provider_penalty += 8
+    if abuse.enabled:
+        cat_score, cat_names = _abuse_category_score(abuse)
+        factors.append(_factor("abuse_report_categories", 0.10, cat_score, cat_names))
+        factors.append(_factor("recent_abuse_reports", 0.05, _recent_report_score(abuse, now),
+                               f"{abuse.total_reports or 0} reports"))
+        infra_score, infra_detail = _infrastructure_score(abuse)
+        factors.append(_factor("infrastructure_context", 0.10, infra_score, infra_detail))
 
-    if vt is None or not getattr(vt, "enabled", False):
-        provider_penalty += 8
+    subtotal = sum(f.contribution for f in factors)
 
-    if provider_penalty:
+    if abuse.is_whitelisted and subtotal > 0:
+        reduction = round(subtotal * 0.5, 2)
         factors.append(IPRiskFactor(
-            name="enrichment_incomplete",
-            weight=1.0,
-            value=min(provider_penalty, 30),
-            contribution=min(provider_penalty, 30),
+            name="abuseipdb_whitelisted",
+            weight=-0.5,
+            value=100.0,
+            contribution=-reduction,
+            detail="AbuseIPDB marks this IP as whitelisted",
         ))
 
-    # 1) Abuse Confidence Score
-    abuse_score = float(abuse.score or 0)
-    factors.append(IPRiskFactor(
-        name="abuseipdb_confidence",
-        weight=0.22,
-        value=abuse_score,
-        contribution=abuse_score * 0.22,
-    ))
+    score = clamp_score(sum(f.contribution for f in factors))
+    confidence = confidence_from_coverage(len(primary), 2)
+    severity = severity_from_score(score) if primary else "unknown"
 
-    # 2) Malicious Behavior Category Score
-    behavior_score = _abuse_behavior_score(abuse)
-    factors.append(IPRiskFactor(
-        name="malicious_behavior_categories",
-        weight=0.15,
-        value=behavior_score,
-        contribution=behavior_score * 0.15,
-    ))
-
-    # 3) Recent Activity / Report Freshness
-    recent_score = _recent_report_risk(abuse)
-    factors.append(IPRiskFactor(
-        name="recent_malicious_reports",
-        weight=0.15,
-        value=recent_score,
-        contribution=recent_score * 0.15,
-    ))
-
-    # 4) ASN / ISP Risk Profile
-    asn_score = _asn_risk_score(ipinfo)
-    factors.append(IPRiskFactor(
-        name="asn_risk_profile",
-        weight=0.12,
-        value=asn_score,
-        contribution=asn_score * 0.12,
-    ))
-
-    # 5) Geolocation Risk
-    geo_score = _geo_risk_score(ipinfo)
-    factors.append(IPRiskFactor(
-        name="geolocation_risk",
-        weight=0.10,
-        value=geo_score,
-        contribution=geo_score * 0.10,
-    ))
-
-    # 6) Reverse DNS / PTR anomalies
-    ptr_score = _reverse_dns_score(dns)
-    factors.append(IPRiskFactor(
-        name="reverse_dns_anomalies",
-        weight=0.10,
-        value=ptr_score,
-        contribution=ptr_score * 0.10,
-    ))
-
-    # 7) IP Freshness (new allocations)
-    fresh_score = _ip_freshness_score(ipinfo)
-    factors.append(IPRiskFactor(
-        name="ip_allocation_freshness",
-        weight=0.08,
-        value=fresh_score,
-        contribution=fresh_score * 0.08,
-    ))
-
-    # 8) VirusTotal detection ratio
-    vt_score = _vt_detection_score(vt) if vt else 0.0
-    factors.append(IPRiskFactor(
-        name="virustotal_detection_ratio",
-        weight=0.08,
-        value=vt_score,
-        contribution=vt_score * 0.08,
-    ))
-
-    # Total score
-    total = int(round(sum(f.contribution for f in factors)))
-    severity = severity_from_score(total)
-
-    return IPRiskScore(score=total, severity=severity, factors=factors)
+    return IPRiskScore(
+        score=score,
+        severity=severity,
+        factors=factors,
+        confidence=confidence,
+        missing_sources=missing,
+    )

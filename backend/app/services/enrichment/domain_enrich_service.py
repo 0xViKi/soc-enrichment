@@ -1,6 +1,7 @@
 # backend/app/services/enrichment/domain_enrich_service.py
-from typing import Any, List, Optional
+import asyncio
 import logging
+from typing import Any, List, Optional
 
 from app.schemas.enrich.domain_enrich import (
     WHOISData,
@@ -11,147 +12,96 @@ from app.schemas.enrich.domain_enrich import (
     DomainEnrichResponse,
 )
 from app.services.enrichment.core_service.dns_service import resolve_dns_records
-from app.services.enrichment.core_service.whois_service import normalize_whois
+from app.services.enrichment.core_service.whois_service import normalize_whois_async
 from app.services.enrichment.core_service.urlscan_service import search_urlscan_domain
-from app.services.enrichment.core_service.vt_service import fetch_vt_domain
+from app.services.enrichment.core_service.vt_service import fetch_vt_domain, vt_categories
 from app.services.risk_scoring.domain_risk import compute_domain_risk
-from app.services.enrichment.core_service.retry import async_retry
+from app.services.enrichment.core_service.retry import guarded_call
+from app.services.enrichment.cache import enrichment_cache, gather_limited
 
 logger = logging.getLogger(__name__)
 
 
-def _safe_normalize_whois(domain: str) -> dict:
-    try:
-        return normalize_whois(domain)
-    except Exception as e:
-        logger.warning("WHOIS lookup failed for %s: %s", domain, e)
-        return {}
+# --------------------------------------------------------
+# Provider response parsing (pure functions, unit-tested)
+# --------------------------------------------------------
 
-
-async def _safe_resolve_dns(domain: str) -> dict:
-    try:
-        return await resolve_dns_records(domain)
-    except Exception as e:
-        logger.warning("DNS record resolution failed for %s: %s", domain, e)
-        return {
-            "a_records": [],
-            "mx_records": [],
-            "txt_records": [],
-            "errors": {"exception": str(e)},
-        }
-
-
-async def _safe_urlscan(domain: str) -> Optional[dict]:
-    try:
-        return await search_urlscan_domain(domain)
-    except Exception as e:
-        logger.warning("URLScan lookup failed for %s: %s", domain, e)
-        return None
-
-
-async def _safe_vt_domain(domain: str) -> Optional[dict]:
-    try:
-        return await fetch_vt_domain(domain)
-    except Exception as e:
-        logger.warning("VirusTotal domain lookup failed for %s: %s", domain, e)
-        return None
-
-
-async def enrich_domain_value(domain: str) -> DomainEnrichResponse:
+def parse_urlscan(raw: Optional[dict]) -> URLScanData:
     """
-    Enrich a single domain and return full enrichment + risk.
-    This is the core logic reused by both:
-      - /enrich/domain API route
-      - internal event pipeline
+    Normalize a urlscan.io search response. A result only counts as malicious
+    when urlscan's overall verdict says so (a non-zero `score` alone is not a
+    malicious verdict).
     """
-    domain: str = domain.strip().lower()
+    if not raw:
+        return URLScanData(enabled=False)
+
+    findings: List[URLScanFinding] = []
+    malicious_count = 0
+    for item in raw.get("results") or []:
+        task = item.get("task", {}) or {}
+        page = item.get("page", {}) or {}
+        overall = (item.get("verdicts", {}) or {}).get("overall", {}) or {}
+        malicious = bool(overall.get("malicious"))
+        if malicious:
+            malicious_count += 1
+        findings.append(
+            URLScanFinding(
+                task_url=task.get("url"),
+                page_url=page.get("url"),
+                status=str(page.get("status")) if page.get("status") is not None else None,
+                tags=item.get("tags", []) or [],
+                malicious=malicious,
+                raw=item,
+            )
+        )
+
+    return URLScanData(enabled=True, results=findings, malicious_count=malicious_count)
+
+
+def parse_vt_domain(raw: Optional[dict], domain: str) -> VirusTotalDomainData:
+    if not raw:
+        return VirusTotalDomainData(enabled=False)
+    attr = raw.get("attributes", {}) or {}
+    parts = domain.split(".")
+    return VirusTotalDomainData(
+        enabled=True,
+        reputation=attr.get("reputation"),
+        last_analysis_stats=attr.get("last_analysis_stats"),
+        last_analysis_date=attr.get("last_analysis_date"),
+        categories=vt_categories(attr),
+        registrar=attr.get("registrar"),
+        tld=parts[-1] if len(parts) >= 2 else None,
+        whois=attr.get("whois"),
+        raw=raw,
+    )
+
+
+async def _enrich_domain_uncached(domain: str) -> DomainEnrichResponse:
     meta: dict[str, Any] = {"errors": {}}
 
-    # ---- WHOIS ----
-    whois_norm = _safe_normalize_whois(domain)
-    whois = WHOISData(**whois_norm)
+    # All providers concurrently. WHOIS (blocking library) runs in a thread.
+    whois_norm, dns_raw, urlscan_raw, vt_raw = await asyncio.gather(
+        guarded_call(meta, "whois", lambda: normalize_whois_async(domain), attempts=1),
+        guarded_call(meta, "dns", lambda: resolve_dns_records(domain), attempts=2, base_delay=0.6),
+        guarded_call(meta, "urlscan", lambda: search_urlscan_domain(domain), base_delay=0.8),
+        guarded_call(meta, "virustotal", lambda: fetch_vt_domain(domain), base_delay=0.8),
+    )
 
-    # ---- DNS ----
-    dns_raw = await async_retry(lambda: resolve_dns_records(domain), attempts=2, base_delay=0.6)
+    whois = WHOISData(**whois_norm) if whois_norm else WHOISData(enabled=False)
+
+    dns_raw = dns_raw or {}
     dns = DNSRecordData(
-        enabled=True,
+        enabled=bool(dns_raw),
         a_records=dns_raw.get("a_records", []),
         mx_records=dns_raw.get("mx_records", []),
         txt_records=dns_raw.get("txt_records", []),
         errors=dns_raw.get("errors", {}),
     )
 
-    # ---- URLScan ----
-    urlscan_raw = await async_retry(lambda: search_urlscan_domain(domain), attempts=3, base_delay=0.8)
-    findings: List[URLScanFinding] = []
-    malicious_count = 0
+    urlscan = parse_urlscan(urlscan_raw)
+    vt = parse_vt_domain(vt_raw, domain)
 
-    if urlscan_raw and "results" in urlscan_raw:
-        for item in urlscan_raw["results"]:
-            task = item.get("task", {}) or {}
-            page = item.get("page", {}) or {}
-            verdicts = item.get("verdicts", {}) or {}
-            malicious = False
-
-            overall = verdicts.get("overall", {}) or {}
-            if overall.get("malicious") or (overall.get("score", 0) > 0):
-                malicious = True
-                malicious_count += 1
-
-            findings.append(
-                URLScanFinding(
-                    task_url=task.get("url"),
-                    page_url=page.get("url"),
-                    status=task.get("status"),
-                    tags=item.get("tags", []),
-                    malicious=malicious,
-                    raw=item,
-                )
-            )
-
-    urlscan = URLScanData(
-        enabled=True if urlscan_raw else False,
-        results=findings,
-        malicious_count=malicious_count,
-    )
-
-    # ---- VirusTotal (Domain) ----
-    vt_raw =  await async_retry(lambda: fetch_vt_domain(domain), attempts=3, base_delay=0.8)
-    if vt_raw:
-        attr = vt_raw.get("attributes", {}) if isinstance(vt_raw, dict) else {}
-        cats = attr.get("categories")
-        if isinstance(cats, dict):
-            categories = list(cats.keys())
-        elif isinstance(cats, list):
-            categories = cats
-        else:
-            categories = []
-
-        tld = None
-        parts = domain.split(".")
-        if len(parts) >= 2:
-            tld = parts[-1]
-
-        vt = VirusTotalDomainData(
-            enabled=True,
-            reputation=attr.get("reputation"),
-            last_analysis_stats=attr.get("last_analysis_stats"),
-            last_analysis_date=attr.get("last_analysis_date"),
-            categories=categories,
-            registrar=attr.get("registrar"),
-            tld=tld,
-            whois=attr.get("whois"),
-            raw=vt_raw,
-        )
-    else:
-        vt = VirusTotalDomainData(enabled=False)
-
-    # ---- Risk ----
-    risk = compute_domain_risk(whois=whois, dns=dns, urlscan=urlscan, vt=vt)
-
-    meta: dict[str, Any] = {
-        # internal use; pipeline can override or ignore
-    }
+    risk = compute_domain_risk(whois=whois, dns=dns, urlscan=urlscan, vt=vt, domain=domain)
 
     return DomainEnrichResponse(
         ioc_type="domain",
@@ -165,18 +115,20 @@ async def enrich_domain_value(domain: str) -> DomainEnrichResponse:
     )
 
 
+def normalize_domain(domain: str) -> str:
+    return domain.strip().lower().rstrip(".")
+
+
+async def enrich_domain_value(domain: str) -> DomainEnrichResponse:
+    """
+    Enrich a single domain (cached) and return full enrichment + risk.
+    Reused by the /enrich/domain route, the event pipeline and email analysis.
+    """
+    value = normalize_domain(domain)
+    return await enrichment_cache.get_or_fetch("domain", value, lambda: _enrich_domain_uncached(value))
+
+
 async def enrich_domains(domains: list[str]) -> list[DomainEnrichResponse]:
-    """
-    Simple batch wrapper for internal event pipeline.
-    (Can be optimized with asyncio.gather later if needed.)
-    """
-    results: list[DomainEnrichResponse] = []
-    seen = set()
-    for d in domains:
-        d_norm = d.strip().lower()
-        if not d_norm or d_norm in seen:
-            continue
-        seen.add(d_norm)
-        res = await enrich_domain_value(d_norm)
-        results.append(res)
-    return results
+    """Batch enrichment for pipeline use (concurrent, bounded, de-duplicated)."""
+    unique = list(dict.fromkeys(normalize_domain(d) for d in domains if d and d.strip()))
+    return list(await gather_limited(unique, enrich_domain_value))

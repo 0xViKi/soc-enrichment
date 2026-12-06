@@ -5,6 +5,7 @@
       "parameters": {
         "httpMethod": "POST",
         "path": "soc-ingest",
+        "authentication": "headerAuth",
         "options": {
           "responseData": "{\"status\":\"ok\"}"
         }
@@ -17,7 +18,13 @@
       ],
       "id": "72f7d276-9634-413a-8656-874b7f8c29ec",
       "name": "Webhook (SOC Ingest)",
-      "webhookId": "faac2123-ea03-4197-80c9-b8956f5c03d4"
+      "webhookId": "faac2123-ea03-4197-80c9-b8956f5c03d4",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "soc-ingest-webhook-key",
+          "name": "SOC Ingest Webhook Key"
+        }
+      }
     },
     {
       "parameters": {
@@ -37,6 +44,8 @@
       "parameters": {
         "method": "POST",
         "url": "http://backend:8000/api/v1/events/ingest",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
         "sendBody": true,
         "specifyBody": "json",
         "jsonBody": "={{$json}}",
@@ -49,7 +58,13 @@
         -80
       ],
       "id": "6c889923-d610-4509-8248-4b82a53376cf",
-      "name": "POST → Backend /events/ingest"
+      "name": "POST → Backend /events/ingest",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "soc-backend-api-key",
+          "name": "SOC Backend API Key"
+        }
+      }
     }
   ],
   "pinData": {},

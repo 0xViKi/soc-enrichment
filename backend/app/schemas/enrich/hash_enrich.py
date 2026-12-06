@@ -23,6 +23,13 @@ class VTData(BaseModel):
     last_analysis_date: Optional[str] = None
     first_submission_date: Optional[str] = None
     reputation: Optional[int] = None
+    # VT popular_threat_classification.suggested_threat_label, e.g. "trojan.wannacry/wanna"
+    threat_label: Optional[str] = None
+    type_tag: Optional[str] = None
+    tags: list[str] = []
+    crowdsourced_yara_count: int = 0
+    # VT sigma_analysis_stats: {"critical": n, "high": n, "medium": n, "low": n}
+    sigma_analysis_stats: Optional[dict[str, int]] = None
     raw: Optional[dict[str, Any]] = None
     detection_ratio: Optional[float] = None  # 0–1
     detection_percentage: Optional[float] = None  # 0–100
@@ -33,12 +40,20 @@ class HashRiskFactor(BaseModel):
     weight: float
     value: float      # 0–100
     contribution: float
+    detail: Optional[str] = None
 
 
 class HashRiskScore(BaseModel):
     score: int
+    # low | medium | high | critical, plus:
+    #   "unknown" - no primary threat-intel source returned data
+    #   "info"    - not scored (e.g. private / reserved IP)
     severity: str
     factors: list[HashRiskFactor]
+    # How much threat intel backs this score: high | medium | low | none.
+    # Missing providers lower confidence; they never add risk.
+    confidence: str = "high"
+    missing_sources: list[str] = []
 
 
 class HashEnrichRequest(BaseModel):

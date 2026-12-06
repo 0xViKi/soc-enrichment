@@ -1,24 +1,27 @@
 # backend/app/services/alerting/webhook_alert_service.py
 import logging
-import requests
 
 from app.schemas.correlation import CorrelationVerdict
 from app.core.config import settings
 from fastapi.encoders import jsonable_encoder
 
+from app.services.enrichment.core_service.http_client import get_http_client
+
 logger = logging.getLogger(__name__)
 
-GENERIC_WEBHOOK_URL = settings.GENERIC_ALERT_WEBHOOK_URL
+
+ALERT_TIMEOUT_SECONDS = 5.0
 
 
-def send_generic_webhook_alert(verdict: CorrelationVerdict, event: dict) -> None:
+async def send_generic_webhook_alert(verdict: CorrelationVerdict, event: dict) -> None:
     """
     Generic JSON webhook for n8n, custom dashboards, etc.
 
     Configure env:
       GENERIC_ALERT_WEBHOOK_URL=https://your-endpoint/ingest
     """
-    if not GENERIC_WEBHOOK_URL:
+    url = settings.GENERIC_ALERT_WEBHOOK_URL
+    if not url:
         logger.info("Generic webhook URL not configured; skipping generic alert.")
         return
 
@@ -26,7 +29,7 @@ def send_generic_webhook_alert(verdict: CorrelationVerdict, event: dict) -> None
         "event_id": verdict.event_id,
         "risk_score": verdict.risk_score,
         "risk_level": verdict.risk_level,
-        "findings": [f.dict() for f in verdict.findings],
+        "findings": [f.model_dump() for f in verdict.findings],
         "event": {
             "source": event.get("source"),
             "severity": str(event.get("severity")),
@@ -37,13 +40,15 @@ def send_generic_webhook_alert(verdict: CorrelationVerdict, event: dict) -> None
             "occurred_at": event.get("occurred_at"),
             "iocs": event.get("iocs"),
         },
+        # Our threat-intel / domain context (see build_enrichment_context)
+        "enrichment": event.get("enrichment"),
     }
 
     # Make it JSON-safe (datetimes → isoformat, enums → values, etc.)
     json_payload = jsonable_encoder(payload)
 
     try:
-        resp = requests.post(GENERIC_WEBHOOK_URL, json=json_payload, timeout=5)
+        resp = await get_http_client().post(url, json=json_payload, timeout=ALERT_TIMEOUT_SECONDS)
         resp.raise_for_status()
     except Exception as exc:
         logger.exception("Failed to send generic webhook alert: %s", exc)

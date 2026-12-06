@@ -2,14 +2,14 @@
 
 from typing import List
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 
 from app.schemas.events import (
     EventIngestRequest,
     EventIngestResponse,
 )
 from app.services.events.event_store_service import event_store_service
-from app.services.events.event_pipeline_service import event_pipeline_service  # NEW
+from app.services.events.event_pipeline_service import event_pipeline_service
 
 router = APIRouter(
     prefix="/events",
@@ -39,10 +39,9 @@ async def ingest_event(payload: EventIngestRequest) -> EventIngestResponse:
 
 
 @router.get("/latest", summary="List latest ingested events (dev/debug)")
-def list_latest_events(limit: int = 50) -> List[dict]:
+def list_latest_events(limit: int = Query(50, ge=1, le=500)) -> List[dict]:
     """
-    Dev/debug endpoint to quickly see what has been ingested.
-    In production, you might protect/remove this.
+    Latest ingested events (newest first), at most 500. Requires an API key.
     """
     return event_store_service.list_events(limit=limit)
 

@@ -1,203 +1,186 @@
 # backend/app/services/events/event_pipeline_service.py
 
-from typing import Dict, Any, List
+import asyncio
+from typing import Any, Dict, List, Optional
 
-from app.schemas.events import EventIngestRequest, EventIngestResponse, IOCBundle
 from app.schemas.correlation import CorrelationInput, CorrelationVerdict
-
-from app.services.events.event_store_service import event_store_service
-from app.services.correlation.correlation_engine import correlation_engine
+from app.schemas.enrich.domain_enrich import DomainEnrichResponse
+from app.schemas.enrich.hash_enrich import HashEnrichResponse
+from app.schemas.enrich.ip_enrich import IPEnrichResponse
+from app.schemas.events import EventIngestRequest, EventIngestResponse, IOCBundle
 from app.services.alerting.alert_dispatcher import dispatch_alerts
+from app.services.correlation.correlation_engine import correlation_engine, is_malicious_category
+from app.services.enrichment.domain_enrich_service import enrich_domains
+from app.services.enrichment.hash_enrich_service import enrich_hashes
+from app.services.enrichment.ip_enrich_service import enrich_ips
+from app.services.events.event_store_service import event_store_service
 
-# Enrichment services
-from app.services.enrichment.ip_enrich_service import enrich_ips    # -> List[IPEnrichResponse]
-from app.services.enrichment.domain_enrich_service import enrich_domains  # -> List[DomainEnrichResponse]
-from app.services.enrichment.hash_enrich_service import enrich_hashes     # -> List[HashEnrichResponse]
+# A VirusTotal verdict counts as "flagged" from this many malicious engines.
+# One or two engines are a common false positive (see risk_utils.vt_engine_score).
+VT_FLAG_MIN_ENGINES = 3
+
+
+def _vt_malicious_engines(stats: Any) -> Optional[int]:
+    """Malicious-engine count from VT last_analysis_stats (dict or VTRawStats)."""
+    if stats is None:
+        return None
+    if isinstance(stats, dict):
+        value = stats.get("malicious")
+    else:
+        value = getattr(stats, "malicious", None)
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _vt_fields(vt: Any) -> Dict[str, Any]:
+    engines = _vt_malicious_engines(vt.last_analysis_stats) if vt and vt.enabled else None
+    return {
+        "vt_malicious_engines": engines,
+        "vt_flagged": engines is not None and engines >= VT_FLAG_MIN_ENGINES,
+    }
+
+
+def _risk_fields(risk: Any) -> Dict[str, Any]:
+    return {
+        "risk_score": risk.score,
+        "risk_severity": risk.severity,
+        "risk_confidence": risk.confidence,
+    }
+
+
+def build_enrichment_context(
+    ip_results: List[IPEnrichResponse],
+    domain_results: List[DomainEnrichResponse],
+    hash_results: List[HashEnrichResponse],
+) -> Dict[str, Any]:
+    """
+    Turn enrichment results into the block the correlation engine reads.
+
+    {
+      "ti": {
+        "ips":     {ip:   {risk_*, vt_malicious_engines, vt_flagged,
+                           abuseipdb_score, abuseipdb_categories}},
+        "domains": {name: {risk_*, vt_malicious_engines, vt_flagged, category}},
+        "hashes":  {hash: {risk_*, vt_malicious_engines, vt_flagged, threat_label}},
+      },
+      "domain_context": {name: {age_days, registrar, privacy_protected}},
+    }
+
+    `vt_flagged` is a real VirusTotal verdict (>= VT_FLAG_MIN_ENGINES engines).
+    The overall enrichment verdict is carried separately in risk_severity.
+    """
+    ips: Dict[str, Any] = {}
+    for r in ip_results:
+        ips[r.value] = {
+            **_risk_fields(r.risk),
+            **_vt_fields(r.vt),
+            "abuseipdb_score": r.abuseipdb.score if r.abuseipdb.enabled else None,
+            "abuseipdb_categories": r.abuseipdb.categories if r.abuseipdb.enabled else [],
+        }
+
+    domains: Dict[str, Any] = {}
+    domain_context: Dict[str, Any] = {}
+    for r in domain_results:
+        # Only a threat-related category is passed on; neutral categories
+        # ("search engines and portals", ...) must not raise a finding.
+        category = next(
+            (c for c in (r.vt.categories or []) if is_malicious_category(c)),
+            None,
+        )
+        domains[r.value] = {
+            **_risk_fields(r.risk),
+            **_vt_fields(r.vt),
+            "category": category,
+        }
+        domain_context[r.value] = {
+            "age_days": r.whois.domain_age_days if r.whois.enabled else None,
+            "registrar": r.whois.registrar,
+            "privacy_protected": r.whois.privacy_protected,
+        }
+
+    hashes: Dict[str, Any] = {}
+    for r in hash_results:
+        hashes[r.value] = {
+            **_risk_fields(r.risk),
+            **_vt_fields(r.vt),
+            "threat_label": r.vt.threat_label if r.vt.enabled else None,
+        }
+
+    return {
+        "ti": {"ips": ips, "domains": domains, "hashes": hashes},
+        "domain_context": domain_context,
+    }
+
+
+def _norm_set(values: List[str]) -> List[str]:
+    return sorted({v.strip().lower() for v in values if v and v.strip()})
 
 
 class EventPipelineService:
     """
     End-to-end pipeline for a single ingested event:
 
-      1. Store event (DB)
-      2. Extract IOCs (IPs / Domains / Hashes)
+      1. Store event (DB) - raw_event is stored as received and never modified
+      2. Extract IOCs (IPs / domains / hashes, plus an email sender domain)
       3. Run IOC enrichment
-      4. Build TI context into raw_event (for correlation engine)
-      5. Persist updated raw_event back to DB
-      6. Run correlation_engine
-      7. Dispatch alerts
-      8. Return EventIngestResponse
+      4. Build the enrichment block and persist it in its own column
+      5. Run correlation_engine
+      6. Dispatch alerts
+      7. Return EventIngestResponse
     """
-
-    def __init__(self) -> None:
-        pass
 
     async def process_ingested_event(
         self, payload: EventIngestRequest
     ) -> EventIngestResponse:
-        # --------------------------------------------------
+        # Database work and correlation (which queries the database) are
+        # synchronous SQLAlchemy calls; run them in worker threads so they
+        # never block the event loop.
+
         # 1) Store the event
-        # --------------------------------------------------
-        event_id = event_store_service.store_event(payload)
+        event_id = await asyncio.to_thread(event_store_service.store_event, payload)
+        event_dict = await asyncio.to_thread(event_store_service.get_event, event_id)
 
-        # Load it back as a dict so we have a single canonical copy
-        event_dict = event_store_service.get_event(event_id)
-
-        # --------------------------------------------------
         # 2) Extract IOCs
-        # --------------------------------------------------
         iocs: IOCBundle = payload.iocs
+        all_ips = sorted({ip.strip() for ip in iocs.src_ips + iocs.dst_ips if ip and ip.strip()})
 
-        src_ips = list(set(iocs.src_ips))
-        dst_ips = list(set(iocs.dst_ips))
-        domains = list(set(iocs.domains))
-        hashes = list(set(iocs.hashes))
+        domains_to_enrich = list(iocs.domains)
+        sender_domain = (payload.raw_event or {}).get("sender_domain")
+        if isinstance(sender_domain, str):
+            domains_to_enrich.append(sender_domain)
+        domains = _norm_set(domains_to_enrich)
+        hashes = _norm_set(iocs.hashes)
 
-        # --------------------------------------------------
-        # 3) Run IOC enrichment
-        #    Each enrich_* call should be tolerant of empty lists and
-        #    return [] if nothing to enrich.
-        # --------------------------------------------------
-        all_ips: List[str] = list(set(src_ips + dst_ips))
+        # 3) Enrichment - all IOC types concurrently (each batch is bounded)
+        async def _none() -> list:
+            return []
 
-        ip_results = await enrich_ips(all_ips) if all_ips else []
-        domain_results = await enrich_domains(domains) if domains else []
-        hash_results = await enrich_hashes(hashes) if hashes else []
+        ip_results, domain_results, hash_results = await asyncio.gather(
+            enrich_ips(all_ips) if all_ips else _none(),
+            enrich_domains(domains) if domains else _none(),
+            enrich_hashes(hashes) if hashes else _none(),
+        )
 
-        # --------------------------------------------------
-        # 4) Build TI context for correlation_engine._rule_threat_intel_hits
-        #
-        #    raw_event["ti"] = {
-        #       "ips": {
-        #           "1.2.3.4": {
-        #               "vt_malicious": bool,
-        #               "abuseipdb_score": float | int | None
-        #           },
-        #       },
-        #       "domains": {
-        #           "example.com": {
-        #               "vt_malicious": bool,
-        #               "category": "phishing" | None,
-        #           },
-        #       },
-        #       "hashes": {
-        #           "abcdef...": {
-        #               "vt_malicious": bool,
-        #               "label": "trojan" | None,
-        #           },
-        #       },
-        #    }
-        # --------------------------------------------------
-        ti_ips: Dict[str, Any] = {}
-        for ip_res in ip_results:
-            ip_value = getattr(ip_res, "value", None)
-            if not ip_value:
-                continue
+        # 4) Enrichment block, stored separately from raw_event
+        enrichment = build_enrichment_context(ip_results, domain_results, hash_results)
+        await asyncio.to_thread(event_store_service.update_event_enrichment, event_id, enrichment)
+        event_dict["enrichment"] = enrichment
 
-            risk = getattr(ip_res, "risk", None)
-            abuse = getattr(ip_res, "abuseipdb", None)
-
-            vt_malicious = False
-            if risk is not None:
-                sev = getattr(risk, "severity", "") or ""
-                vt_malicious = str(sev).lower() in ("high", "critical")
-
-            abuse_score = None
-            if abuse is not None:
-                abuse_score = getattr(abuse, "score", None)
-
-            ti_ips[ip_value] = {
-                "vt_malicious": vt_malicious,
-                "abuseipdb_score": abuse_score,
-            }
-
-        ti_domains: Dict[str, Any] = {}
-        for d_res in domain_results:
-            d_value = getattr(d_res, "value", None)
-            if not d_value:
-                continue
-
-            risk = getattr(d_res, "risk", None)
-            vt = getattr(d_res, "vt", None)
-
-            vt_malicious = False
-            if risk is not None:
-                sev = getattr(risk, "severity", "") or ""
-                vt_malicious = str(sev).lower() in ("high", "critical")
-
-            category = None
-            # VirusTotal domain categories is typically a list or dict of tags
-            if vt is not None:
-                cats = getattr(vt, "categories", None)
-                if isinstance(cats, list) and cats:
-                    category = cats[0]
-                elif isinstance(cats, dict) and cats:
-                    category = list(cats.keys())[0]
-
-            ti_domains[d_value] = {
-                "vt_malicious": vt_malicious,
-                "category": category,
-            }
-
-        ti_hashes: Dict[str, Any] = {}
-        for h_res in hash_results:
-            h_value = getattr(h_res, "value", None)
-            if not h_value:
-                continue
-
-            risk = getattr(h_res, "risk", None)
-            vt = getattr(h_res, "vt", None)
-
-            vt_malicious = False
-            if risk is not None:
-                sev = getattr(risk, "severity", "") or ""
-                vt_malicious = str(sev).lower() in ("high", "critical")
-
-            label = None
-            if vt is not None:
-                names = getattr(vt, "names", None)
-                if isinstance(names, list) and names:
-                    label = names[0]
-
-            ti_hashes[h_value] = {
-                "vt_malicious": vt_malicious,
-                "label": label,
-            }
-
-        # Attach TI block into raw_event, preserving any existing content
-        raw_event = event_dict.get("raw_event") or {}
-        ti_block = raw_event.get("ti") or {}
-
-        ti_block.setdefault("ips", {}).update(ti_ips)
-        ti_block.setdefault("domains", {}).update(ti_domains)
-        ti_block.setdefault("hashes", {}).update(ti_hashes)
-
-        raw_event["ti"] = ti_block
-
-        # Update in-memory copy used for correlation + alerting
-        event_dict["raw_event"] = raw_event
-
-        # Persist enriched raw_event back into the DB
-        event_store_service.update_event_raw_event(event_id, raw_event)
-
-        # --------------------------------------------------
-        # 5) Run correlation engine
-        # --------------------------------------------------
+        # 5) Correlation
         ci = CorrelationInput(
             event_id=event_id,
-            extracted_iocs=iocs.dict(),
-            raw_event=raw_event,
+            extracted_iocs=iocs.model_dump(),
+            raw_event=payload.raw_event or {},
+            enrichment=enrichment,
         )
-        verdict: CorrelationVerdict = correlation_engine.correlate_event(ci)
+        verdict: CorrelationVerdict = await asyncio.to_thread(correlation_engine.correlate_event, ci)
 
-        # --------------------------------------------------
-        # 6) Dispatch alerts
-        # --------------------------------------------------
-        dispatch_alerts(verdict, event_dict)
+        # 6) Alerts
+        await dispatch_alerts(verdict, event_dict)
 
-        # --------------------------------------------------
-        # 7) Return API response
-        # --------------------------------------------------
+        # 7) Response
         return EventIngestResponse(
             event_id=event_id,
             status="accepted",

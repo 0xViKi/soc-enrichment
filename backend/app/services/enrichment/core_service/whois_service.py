@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -10,6 +11,14 @@ def _parse_date(value: Any) -> Optional[datetime]:
     if isinstance(value, datetime):
         return value
     return None
+
+
+def _first_str(value: Any) -> Optional[str]:
+    if isinstance(value, (list, tuple)):
+        value = next((v for v in value if v), None)
+    if value is None:
+        return None
+    return str(value)
 
 
 def _compute_domain_age_days(created: Optional[datetime]) -> Optional[int]:
@@ -77,12 +86,22 @@ def normalize_whois(domain: str) -> dict[str, Any]:
 
     return {
         "enabled": True,
-        "registrar": raw.get("registrar"),
+        "registrar": _first_str(raw.get("registrar")),
         "creation_date": created.isoformat() if created else None,
         "expiration_date": expires.isoformat() if expires else None,
         "updated_date": updated.isoformat() if updated else None,
-        "domain_name": raw.get("domain_name"),
+        # python-whois often returns a list (e.g. ["GOOGLE.COM", "google.com"]);
+        # WHOISData expects a string, so a list used to fail validation.
+        "domain_name": (_first_str(raw.get("domain_name")) or domain).lower(),
         "raw": raw,
         "domain_age_days": age_days,
         "privacy_protected": privacy,
     }
+
+
+async def normalize_whois_async(domain: str) -> dict[str, Any]:
+    """
+    Non-blocking wrapper: python-whois uses blocking sockets (and can take
+    several seconds), so run it in a worker thread.
+    """
+    return await asyncio.to_thread(normalize_whois, domain)

@@ -1,14 +1,26 @@
 # backend/app/services/events/event_store_service.py
 
-from typing import Dict, List
-from datetime import datetime
+from typing import Dict, List, Optional
+from datetime import datetime, timezone
 import uuid
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.schemas.events import EventIngestRequest
 from app.models.event_record import EventRecord
 from app.db.session import SessionLocal   # your DB session factory
+
+
+def _to_naive_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """
+    The events table stores naive UTC timestamps. Convert timezone-aware
+    input (e.g. "2026-12-01T10:00:00+11:00") to UTC first; otherwise the
+    offset is lost and time-window correlation is off by hours.
+    """
+    if value is None or value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
 class EventStoreService:
@@ -35,7 +47,7 @@ class EventStoreService:
         db = self._get_db()
         try:
             event_id = str(uuid.uuid4())
-            occurred_at = payload.occurred_at or datetime.utcnow()
+            occurred_at = _to_naive_utc(payload.occurred_at) or datetime.utcnow()
 
             record = EventRecord(
                 id=event_id,
@@ -46,7 +58,7 @@ class EventStoreService:
                 event_type=payload.event_type,
                 occurred_at=occurred_at,
                 description=payload.description,
-                iocs=payload.iocs.dict(),
+                iocs=payload.iocs.model_dump(),
                 raw_event=payload.raw_event,
                 created_at=datetime.utcnow(),
             )
@@ -62,15 +74,17 @@ class EventStoreService:
     def get_event(self, event_id: str) -> Dict:
         """
         Fetch a single event as a plain dict (for correlation & alerting).
-        Raises if not found.
+        Raises KeyError if not found (the route maps this to 404).
         """
         db = self._get_db()
         try:
             record = (
                 db.query(EventRecord)
                 .filter(EventRecord.id == event_id)
-                .one()
+                .one_or_none()
             )
+            if record is None:
+                raise KeyError(event_id)
             return {
                 "id": record.id,
                 "source": record.source,
@@ -82,6 +96,7 @@ class EventStoreService:
                 "description": record.description,
                 "iocs": record.iocs,
                 "raw_event": record.raw_event,
+                "enrichment": record.enrichment,
                 "created_at": record.created_at,
             }
         finally:
@@ -115,6 +130,7 @@ class EventStoreService:
                         "description": r.description,
                         "iocs": r.iocs,
                         "raw_event": r.raw_event,
+                        "enrichment": r.enrichment,
                         "created_at": r.created_at,
                     }
                 )
@@ -123,12 +139,38 @@ class EventStoreService:
             db.close()
 
     # --------------------------------------------------------
-    # Partial update (for TI-enriched raw_event)
+    # Correlation queries
     # --------------------------------------------------------
-    def update_event_raw_event(self, event_id: str, raw_event: Dict) -> None:
+    def count_events_with_src_ip(
+        self,
+        ip: str,
+        since: datetime,
+        event_type: Optional[str] = None,
+    ) -> int:
         """
-        Update only the raw_event JSON for an existing event.
-        Used by the event pipeline after adding TI context.
+        Count events since `since` (naive UTC, by occurred_at) whose
+        iocs.src_ips contains `ip`. Runs in the database (JSONB containment,
+        GIN-indexed) instead of scanning recent events in Python.
+        """
+        db = self._get_db()
+        try:
+            q = db.query(func.count(EventRecord.id)).filter(
+                EventRecord.occurred_at >= since,
+                EventRecord.iocs["src_ips"].contains([ip]),
+            )
+            if event_type is not None:
+                q = q.filter(EventRecord.event_type == event_type)
+            return int(q.scalar() or 0)
+        finally:
+            db.close()
+
+    # --------------------------------------------------------
+    # Partial update (enrichment results)
+    # --------------------------------------------------------
+    def update_event_enrichment(self, event_id: str, enrichment: Dict) -> None:
+        """
+        Store the pipeline's enrichment block for an existing event.
+        raw_event is never modified after ingest.
         """
         db = self._get_db()
         try:
@@ -137,7 +179,7 @@ class EventStoreService:
                 .filter(EventRecord.id == event_id)
                 .one()
             )
-            record.raw_event = raw_event
+            record.enrichment = enrichment
             db.commit()
         finally:
             db.close()

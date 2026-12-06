@@ -1,63 +1,79 @@
-from typing import List, Optional, Tuple
+"""
+DNS lookups using dnspython's asyncio resolver, so lookups never block the
+event loop.
+"""
+import asyncio
+from typing import Any, Optional
 
+import dns.asyncresolver
 import dns.resolver
+import dns.reversename
+
+DNS_LIFETIME_SECONDS = 5.0
 
 
-async def resolve_a_records(ip_or_host: str) -> tuple[list[str], Optional[str]]:
+def _resolver() -> dns.asyncresolver.Resolver:
+    resolver = dns.asyncresolver.Resolver()
+    resolver.lifetime = DNS_LIFETIME_SECONDS
+    return resolver
+
+
+async def resolve_ptr(ip: str) -> tuple[Optional[str], Optional[str]]:
     """
-    For IPs, return empty. For hostnames, try to get A records.
-    Used by IP enrichment for now.
+    Reverse (PTR) lookup for an IP address.
+    Returns (hostname or None, None). No PTR record (NXDOMAIN / no answer) is
+    not an error; timeouts and resolver failures raise, so the caller can
+    retry, record the error and skip caching.
     """
-    if all(ch.isdigit() or ch in ".:" for ch in ip_or_host):
-        # Looks like pure IP, no DNS lookup
-        return [], None
-
-    resolver = dns.resolver.Resolver()
     try:
-        answers = resolver.resolve(ip_or_host, "A")
-        a_records: List[str] = [str(rdata.address) for rdata in answers]
-        return a_records, None
-    except Exception as e:
-        return [], str(e)
+        answers = await _resolver().resolve(dns.reversename.from_address(ip), "PTR")
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return None, None
+    for rdata in answers:
+        return str(rdata.target).rstrip("."), None
+    return None, None
+
+
+async def _resolve(resolver: dns.asyncresolver.Resolver, domain: str, rtype: str) -> list[Any]:
+    return list(await resolver.resolve(domain, rtype))
 
 
 async def resolve_dns_records(domain: str) -> dict:
     """
-    Resolve A, MX, and TXT records for a domain.
-    Returns a dict with lists + optional error fields.
+    Resolve A, MX and TXT records for a domain concurrently.
+    Returns a dict with lists + per-record-type error strings.
     """
-    resolver = dns.resolver.Resolver()
-    result = {
+    resolver = _resolver()
+    result: dict = {
         "a_records": [],
         "mx_records": [],
         "txt_records": [],
         "errors": {},
     }
 
-    # A records
-    try:
-        answers = resolver.resolve(domain, "A")
-        result["a_records"] = [str(r.address) for r in answers]
-    except Exception as e:
-        result["errors"]["A"] = str(e)
+    a, mx, txt = await asyncio.gather(
+        _resolve(resolver, domain, "A"),
+        _resolve(resolver, domain, "MX"),
+        _resolve(resolver, domain, "TXT"),
+        return_exceptions=True,
+    )
 
-    # MX records
-    try:
-        answers = resolver.resolve(domain, "MX")
-        result["mx_records"] = [str(r.exchange).rstrip(".") for r in answers]
-    except Exception as e:
-        result["errors"]["MX"] = str(e)
+    if isinstance(a, BaseException):
+        result["errors"]["A"] = str(a)
+    else:
+        result["a_records"] = [str(r.address) for r in a]
 
-    # TXT records
-    try:
-        answers = resolver.resolve(domain, "TXT")
-        txt_values: list[str] = []
-        for r in answers:
-            # r.strings is a tuple of bytes
-            parts = [p.decode("utf-8", errors="ignore") for p in r.strings]
-            txt_values.append("".join(parts))
-        result["txt_records"] = txt_values
-    except Exception as e:
-        result["errors"]["TXT"] = str(e)
+    if isinstance(mx, BaseException):
+        result["errors"]["MX"] = str(mx)
+    else:
+        result["mx_records"] = [str(r.exchange).rstrip(".") for r in mx]
+
+    if isinstance(txt, BaseException):
+        result["errors"]["TXT"] = str(txt)
+    else:
+        # r.strings is a tuple of bytes
+        result["txt_records"] = [
+            "".join(p.decode("utf-8", errors="ignore") for p in r.strings) for r in txt
+        ]
 
     return result
