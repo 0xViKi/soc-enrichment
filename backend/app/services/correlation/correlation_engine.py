@@ -1,5 +1,5 @@
 # backend/app/services/correlation/correlation_engine.py
-from typing import List
+from typing import List, Optional, Tuple
 from datetime import datetime, timedelta
 
 from app.schemas.correlation import (
@@ -37,12 +37,13 @@ class CorrelationEngine:
       4. Threat intel escalation (VT / AbuseIPDB style fields in raw_event).
       5. Email-oriented rules (SPF/DKIM/DMARC + suspicious links + new domain).
 
-    NOTE: This engine assumes upstream components (email analysis / enrichment
-    services) inject extra context into event['raw_event'], such as:
-      - domain_age_days
-      - vt_* verdicts
-      - abuseipdb_score
-      - email_security: {spf_result, dkim_result, dmarc_result, ...}
+    Inputs (see CorrelationInput):
+      - enrichment: produced by our own pipeline (build_enrichment_context).
+        The only source of threat-intel verdicts and domain age.
+      - raw_event: the original SIEM payload. Only used for source telemetry
+        the SIEM / email gateway owns: email_security {spf_result, ...},
+        link_stats, sender_domain. Threat-intel-looking keys in raw_event
+        (e.g. "ti", "domain_context") are ignored.
     """
 
 
@@ -91,6 +92,7 @@ class CorrelationEngine:
 
         iocs = ci.extracted_iocs or {}
         raw_event = ci.raw_event or {}
+        enrichment = ci.enrichment or {}
         now = datetime.utcnow()
 
         recent_events = event_store_service.list_events(limit=500)
@@ -107,17 +109,17 @@ class CorrelationEngine:
 
         # 2) Domain / DNS based (new domain)
         findings.extend(
-            self._rule_new_domain_age(event, iocs, raw_event)
+            self._rule_new_domain_age(event, iocs, raw_event, enrichment)
         )
 
-        # 3) Threat intel hits (VT / AbuseIPDB style in raw_event)
+        # 3) Threat intel hits (from our enrichment only)
         findings.extend(
-            self._rule_threat_intel_hits(event, iocs, raw_event)
+            self._rule_threat_intel_hits(event, iocs, enrichment)
         )
 
         # 4) Email-specific security rules (SPF/DKIM/DMARC + links)
         findings.extend(
-            self._rule_email_security(event, iocs, raw_event)
+            self._rule_email_security(event, iocs, raw_event, enrichment)
         )
 
         risk_score = self._compute_risk_score(event, findings)
@@ -130,6 +132,43 @@ class CorrelationEngine:
             findings=findings,
             timestamp=now,
         )
+
+    # -------------------------------------------------------------------------
+    # Helpers
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _norm_domain(d: object) -> str:
+        return str(d or "").strip().lower().rstrip(".")
+
+    def _domain_age(self, enrichment: dict, domain: object) -> Optional[float]:
+        ctx = (enrichment.get("domain_context") or {}).get(self._norm_domain(domain)) or {}
+        age = ctx.get("age_days")
+        if age is None:
+            return None
+        try:
+            return float(age)
+        except (TypeError, ValueError):
+            return None
+
+    def _sender_domain_age(
+        self, raw_event: dict, enrichment: dict
+    ) -> Tuple[Optional[str], Optional[float]]:
+        """
+        Sender domain comes from the source event; its age comes from our
+        WHOIS enrichment. A client-supplied sender_domain_age_days is only
+        used when enrichment has no answer for that domain.
+        """
+        sender_domain = raw_event.get("sender_domain")
+        if not sender_domain:
+            return None, None
+
+        age = self._domain_age(enrichment, sender_domain)
+        if age is None and raw_event.get("sender_domain_age_days") is not None:
+            try:
+                age = float(raw_event.get("sender_domain_age_days"))
+            except (TypeError, ValueError):
+                age = None
+        return str(sender_domain), age
 
     # -------------------------------------------------------------------------
     # Rule 1: Repeated IP activity
@@ -266,33 +305,18 @@ class CorrelationEngine:
         event: dict,
         iocs: dict,
         raw_event: dict,
+        enrichment: dict,
     ) -> List[CorrelationFinding]:
         """
-        Detect use of very new domains.
-
-        Assumes upstream has added one of:
-          - raw_event["domain_context"][domain]["age_days"]
-          - raw_event["domain_age_days"] (for primary sender domain)
+        Detect use of very new domains, using WHOIS age from
+        enrichment["domain_context"][domain]["age_days"].
         """
         findings: List[CorrelationFinding] = []
 
-        domains = iocs.get("domains") or []
-        domain_ctx = raw_event.get("domain_context") or {}
-
         # 1) Per-IOC domains
-        for d in domains:
-            age_days = None
-
-            ctx = domain_ctx.get(d) or {}
-            if "age_days" in ctx:
-                age_days = ctx.get("age_days")
-
+        for d in iocs.get("domains") or []:
+            age_days = self._domain_age(enrichment, d)
             if age_days is None:
-                continue
-
-            try:
-                age_days = float(age_days)
-            except Exception:
                 continue
 
             if age_days <= self.NEW_DOMAIN_CRITICAL_DAYS:
@@ -317,14 +341,7 @@ class CorrelationEngine:
             )
 
         # 2) Primary/sender domain for email (if provided)
-        sender_domain = raw_event.get("sender_domain")
-        sender_age = raw_event.get("sender_domain_age_days")
-
-        if sender_domain and sender_age is not None:
-            try:
-                sender_age = float(sender_age)
-            except Exception:
-                sender_age = None
+        sender_domain, sender_age = self._sender_domain_age(raw_event, enrichment)
 
         if sender_domain and sender_age is not None:
             if sender_age <= self.NEW_DOMAIN_CRITICAL_DAYS:
@@ -357,74 +374,74 @@ class CorrelationEngine:
     # -------------------------------------------------------------------------
     # Rule 4: Threat intel escalation (VT / AbuseIPDB, etc.)
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _enrichment_risk_reason(ctx: dict) -> Optional[str]:
+        sev = str(ctx.get("risk_severity") or "").lower()
+        if sev in ("high", "critical"):
+            return f"Enrichment risk score {ctx.get('risk_score')} ({sev})"
+        return None
+
+    @staticmethod
+    def _vt_reason(ctx: dict, kind: str) -> Optional[str]:
+        if ctx.get("vt_flagged"):
+            return f"VirusTotal: {ctx.get('vt_malicious_engines')} engines flag {kind} as malicious"
+        return None
+
     def _rule_threat_intel_hits(
         self,
         event: dict,
         iocs: dict,
-        raw_event: dict,
+        enrichment: dict,
     ) -> List[CorrelationFinding]:
         """
-        Escalate severity when threat intel flags IOCs as malicious.
+        Escalate when our enrichment flags IOCs. Reads enrichment["ti"]
+        (see build_enrichment_context), keyed by normalized IOC value:
 
-        Assumes upstream has added something like:
-          raw_event["ti"] = {
-            "ips": {
-              "1.2.3.4": {
-                "vt_malicious": True,
-                "abuseipdb_score": 85
-              },
-              ...
-            },
-            "domains": {
-              "example.com": {
-                "vt_malicious": False,
-                "category": "phishing"
-              },
-              ...
-            },
-            "hashes": {
-              "abcdef...": {
-                "vt_malicious": True,
-                "label": "trojan"
-              }
-            }
-          }
+          ips:     {vt_flagged, vt_malicious_engines, abuseipdb_score, risk_severity, ...}
+          domains: {vt_flagged, vt_malicious_engines, category, risk_severity, ...}
+          hashes:  {vt_flagged, vt_malicious_engines, threat_label, risk_severity, ...}
         """
         findings: List[CorrelationFinding] = []
 
-        ti = raw_event.get("ti") or {}
+        ti = enrichment.get("ti") or {}
         ip_ti = ti.get("ips") or {}
         domain_ti = ti.get("domains") or {}
         hash_ti = ti.get("hashes") or {}
 
         # IP threat intel
-        ips_to_check = set((iocs.get("src_ips") or []) + (iocs.get("dst_ips") or []))
+        ips_to_check = sorted({
+            str(ip).strip()
+            for ip in (iocs.get("src_ips") or []) + (iocs.get("dst_ips") or [])
+            if ip
+        })
         for ip in ips_to_check:
             ctx = ip_ti.get(ip) or {}
-            vt_bad = bool(ctx.get("vt_malicious"))
-            abuse_score = ctx.get("abuseipdb_score")
-
-            # AbuseIPDB score escalation
-            if abuse_score is not None:
-                try:
-                    abuse_score = float(abuse_score)
-                except Exception:
-                    abuse_score = None
-
             severity = None
             reasons = []
 
-            if vt_bad:
+            vt_reason = self._vt_reason(ctx, "IP")
+            if vt_reason:
                 severity = "high"
-                reasons.append("VirusTotal flags IP as malicious")
+                reasons.append(vt_reason)
+
+            abuse_score = ctx.get("abuseipdb_score")
+            try:
+                abuse_score = float(abuse_score) if abuse_score is not None else None
+            except (TypeError, ValueError):
+                abuse_score = None
 
             if abuse_score is not None:
                 if abuse_score >= self.ABUSEIPDB_HIGH_SCORE:
                     severity = "high"
-                    reasons.append(f"AbuseIPDB score {abuse_score}")
-                elif abuse_score >= self.ABUSEIPDB_MEDIUM_SCORE and severity is None:
-                    severity = "medium"
-                    reasons.append(f"AbuseIPDB score {abuse_score}")
+                    reasons.append(f"AbuseIPDB score {abuse_score:g}")
+                elif abuse_score >= self.ABUSEIPDB_MEDIUM_SCORE:
+                    severity = severity or "medium"
+                    reasons.append(f"AbuseIPDB score {abuse_score:g}")
+
+            risk_reason = self._enrichment_risk_reason(ctx)
+            if risk_reason and severity != "high":
+                severity = "high"
+                reasons.append(risk_reason)
 
             if severity:
                 findings.append(
@@ -441,30 +458,35 @@ class CorrelationEngine:
 
         # Domain threat intel
         for d in iocs.get("domains") or []:
-            ctx = domain_ti.get(d) or {}
-            vt_bad = bool(ctx.get("vt_malicious"))
+            ctx = domain_ti.get(self._norm_domain(d)) or {}
             category = ctx.get("category")
             if not is_malicious_category(category):
                 category = None
 
-            if not vt_bad and not category:
-                continue
+            reasons = []
+            severity = None
 
-            if vt_bad:
+            vt_reason = self._vt_reason(ctx, "domain")
+            if vt_reason:
                 severity = "high"
-            else:
-                severity = "medium"
+                reasons.append(vt_reason)
 
-            desc_parts = []
-            if vt_bad:
-                desc_parts.append("VirusTotal flags domain as malicious")
+            risk_reason = self._enrichment_risk_reason(ctx)
+            if risk_reason and severity != "high":
+                severity = "high"
+                reasons.append(risk_reason)
+
             if category:
-                desc_parts.append(f"Category={category}")
+                severity = severity or "medium"
+                reasons.append(f"Category={category}")
+
+            if not severity:
+                continue
 
             findings.append(
                 CorrelationFinding(
                     type="domain_threat_intel",
-                    description=f"Threat intel for domain {d}: " + "; ".join(desc_parts),
+                    description=f"Threat intel for domain {d}: " + "; ".join(reasons),
                     severity=severity,
                     metadata={"domain": d, "ti": ctx},
                 )
@@ -472,15 +494,21 @@ class CorrelationEngine:
 
         # Hash threat intel
         for h in iocs.get("hashes") or []:
-            ctx = hash_ti.get(h) or {}
-            vt_bad = bool(ctx.get("vt_malicious"))
-            label = ctx.get("label")
+            ctx = hash_ti.get(str(h).strip().lower()) or {}
+            reasons = []
 
-            if not vt_bad:
+            vt_reason = self._vt_reason(ctx, "file")
+            if vt_reason:
+                reasons.append(vt_reason)
+            risk_reason = self._enrichment_risk_reason(ctx)
+            if risk_reason:
+                reasons.append(risk_reason)
+
+            if not reasons:
                 continue
 
-            severity = "high"
-            desc = f"File hash {h} flagged as malicious by VirusTotal"
+            label = ctx.get("threat_label")
+            desc = f"File hash {h} flagged as malicious: " + "; ".join(reasons)
             if label:
                 desc += f" (label={label})"
 
@@ -488,7 +516,7 @@ class CorrelationEngine:
                 CorrelationFinding(
                     type="hash_threat_intel",
                     description=desc,
-                    severity=severity,
+                    severity="high",
                     metadata={"hash": h, "ti": ctx},
                 )
             )
@@ -503,6 +531,7 @@ class CorrelationEngine:
         event: dict,
         iocs: dict,
         raw_event: dict,
+        enrichment: dict,
     ) -> List[CorrelationFinding]:
         """
         Email-oriented correlation:
@@ -532,8 +561,7 @@ class CorrelationEngine:
         suspicious_links = int(link_stats.get("suspicious_links", 0))
         total_links = int(link_stats.get("total_links", 0))
 
-        sender_domain = raw_event.get("sender_domain")
-        sender_age = raw_event.get("sender_domain_age_days")
+        sender_domain, sender_age = self._sender_domain_age(raw_event, enrichment)
 
         # SPF/DKIM/DMARC combined finding
         fail_count = 0
@@ -595,11 +623,6 @@ class CorrelationEngine:
             )
 
         # Combo: new sender domain + auth failures OR suspicious links
-        try:
-            sender_age = float(sender_age) if sender_age is not None else None
-        except Exception:
-            sender_age = None
-
         if sender_domain and sender_age is not None and sender_age <= self.NEW_DOMAIN_MEDIUM_DAYS:
             # If we already had serious email findings, upgrade
             has_email_high = any(

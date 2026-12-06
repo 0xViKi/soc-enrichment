@@ -33,4 +33,10 @@ class CorrelationInput(BaseModel):
     """
     event_id: str
     extracted_iocs: Dict
+    # Original SIEM payload. Used only for source telemetry such as
+    # email_security / link_stats - never for threat-intel verdicts.
     raw_event: Dict
+    # Produced by the event pipeline (see build_enrichment_context):
+    #   {"ti": {"ips": {...}, "domains": {...}, "hashes": {...}},
+    #    "domain_context": {domain: {"age_days": int | None, ...}}}
+    enrichment: Dict = {}

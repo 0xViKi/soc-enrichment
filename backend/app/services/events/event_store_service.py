@@ -62,15 +62,17 @@ class EventStoreService:
     def get_event(self, event_id: str) -> Dict:
         """
         Fetch a single event as a plain dict (for correlation & alerting).
-        Raises if not found.
+        Raises KeyError if not found (the route maps this to 404).
         """
         db = self._get_db()
         try:
             record = (
                 db.query(EventRecord)
                 .filter(EventRecord.id == event_id)
-                .one()
+                .one_or_none()
             )
+            if record is None:
+                raise KeyError(event_id)
             return {
                 "id": record.id,
                 "source": record.source,
@@ -82,6 +84,7 @@ class EventStoreService:
                 "description": record.description,
                 "iocs": record.iocs,
                 "raw_event": record.raw_event,
+                "enrichment": record.enrichment,
                 "created_at": record.created_at,
             }
         finally:
@@ -115,6 +118,7 @@ class EventStoreService:
                         "description": r.description,
                         "iocs": r.iocs,
                         "raw_event": r.raw_event,
+                        "enrichment": r.enrichment,
                         "created_at": r.created_at,
                     }
                 )
@@ -123,12 +127,12 @@ class EventStoreService:
             db.close()
 
     # --------------------------------------------------------
-    # Partial update (for TI-enriched raw_event)
+    # Partial update (enrichment results)
     # --------------------------------------------------------
-    def update_event_raw_event(self, event_id: str, raw_event: Dict) -> None:
+    def update_event_enrichment(self, event_id: str, enrichment: Dict) -> None:
         """
-        Update only the raw_event JSON for an existing event.
-        Used by the event pipeline after adding TI context.
+        Store the pipeline's enrichment block for an existing event.
+        raw_event is never modified after ingest.
         """
         db = self._get_db()
         try:
@@ -137,7 +141,7 @@ class EventStoreService:
                 .filter(EventRecord.id == event_id)
                 .one()
             )
-            record.raw_event = raw_event
+            record.enrichment = enrichment
             db.commit()
         finally:
             db.close()

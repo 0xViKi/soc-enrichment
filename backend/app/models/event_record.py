@@ -18,6 +18,10 @@ class EventRecord(Base):
     description = Column(String, nullable=True)
 
     iocs = Column(JSONB)        # {"src_ips": [...], "domains": [...], ...}
-    raw_event = Column(JSONB)   # original SIEM / enrichment context
+    raw_event = Column(JSONB)   # original SIEM payload, exactly as received
+
+    # Output of our own enrichment (threat intel + domain context). Kept
+    # separate from raw_event so a client cannot inject or override verdicts.
+    enrichment = Column(JSONB, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow, index=True)
